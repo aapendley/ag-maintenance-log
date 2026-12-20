@@ -1,0 +1,18 @@
+export type Urgency = "low" | "normal" | "high" | "unsafe";
+export type LogStatus = "open" | "needs_parts" | "done";
+export interface Analysis {
+  equipment: string; equipmentType: string; ranch: string; problemEs: string; problemEn: string;
+  location: string; urgency: Urgency; actionEs: string; actionEn: string; parts: string;
+  canRun: boolean | null; followUpRequired: boolean; followUpDate: string; followUpNote: string;
+  isStandardMaintenance: boolean; nextMaintenanceDate: string; nextMaintenanceEngineHours: number | null;
+  engineHours: number | null; laborHours: number | null;
+  summaryEs: string; summaryEn: string; clarifyingQuestions: { es: string; en: string; field: string }[];
+}
+export interface LogEntry extends Analysis {
+  id: string; loggedBy: string; createdAt: string; status: LogStatus; originalText: string;
+}
+export interface Worker { id: string; name: string; pin: string; }
+export interface WorkerPublic { id: string; name: string; active: boolean; createdAt: string; }
+export interface Equipment { id: string; name: string; type: string; ranch: string;
+  currentEngineHours: number | null; nextMaintenanceDate: string;
+  nextMaintenanceEngineHours: number | null; createdAt: string; }

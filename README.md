@@ -1,1 +1,82 @@
-# ag-maintenance-log
+# Agriculture Maintenance Log (standalone)
+
+Spanish voice/text maintenance logs from workers → clarifying questions → structured English records for ranch/farm managers. Worker view (Spanish, name + PIN) and manager dashboard (English, PIN) in one installable PWA.
+
+**Stack:** Next.js (App Router) · Supabase (Postgres) · OpenAI (Whisper transcription + GPT analysis) · Vercel hosting · GitHub for code.
+
+**Two modes (decided server-side by `/api/session`):**
+- **Supabase mode** (`NEXT_PUBLIC_SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` set): real shared database. Worker/manager PIN login is verified on the server against scrypt hashes and sets a signed, httpOnly session cookie (12h). Every read/write goes through authenticated API routes using the service-role key; tables have RLS enabled with no public policies, and the browser never sees the service key or any PIN hash. 5 wrong PINs lock that login for 15 minutes.
+- **Demo mode** (Supabase env absent): clearly labeled in the UI; data lives in that browser's localStorage only and is not shared between devices. Rule-based analyzer unless `OPENAI_API_KEY` is set.
+
+## Step-by-step setup
+
+### 1. GitHub (own the code)
+1. Create a free account at github.com (if needed) → **New repository** → name it `ag-maintenance-log` → Private is fine.
+2. From this folder:
+   ```bash
+   git init && git add . && git commit -m "Agriculture maintenance log pilot"
+   git branch -M main
+   git remote add origin https://github.com/<your-username>/ag-maintenance-log.git
+   git push -u origin main
+   ```
+
+### 2. Supabase (database)
+1. Create a free project at supabase.com (pick a region near California, e.g. US West).
+2. **SQL Editor → New query** → paste all of `supabase/schema.sql` → **Run**. This creates `workers`, `equipment`, `logs` with row-level security locked down (no public access).
+3. **Project Settings → API**: copy the **Project URL** and **service_role key** (keep service_role secret — server only; the anon key is not used by the browser).
+
+### 3. OpenAI (voice + translation + clarifying questions)
+1. Create an account at platform.openai.com → **API keys → Create new secret key**. Add a small amount of billing credit (pilot usage is cents per log).
+2. The key is only used in server routes (`src/app/api/analyze`, `src/app/api/transcribe`) — never shipped to the browser.
+
+### 4. Vercel (hosting + shareable link)
+1. Create a free account at vercel.com → **Add New → Project** → import the GitHub repo.
+2. Framework preset: **Next.js** (auto-detected). Root directory: this folder if the repo root differs.
+3. **Environment Variables** — add all of these (see `.env.example`):
+   - `NEXT_PUBLIC_SUPABASE_URL`
+   - `SUPABASE_SERVICE_ROLE_KEY` (secret)
+   - `SESSION_SECRET` (secret, long random value; signs session cookies)
+   - optional `MANAGER_SETUP_CODE` (secret; if set, first-time manager PIN creation requires it — recommended so a stranger who finds the link first can't claim the manager PIN)
+   - `OPENAI_API_KEY` (secret)
+   - optional: `OPENAI_ANALYZE_MODEL`, `OPENAI_TRANSCRIBE_MODEL`
+4. **Deploy**. You get a real HTTPS URL like `ag-maintenance-log.vercel.app` — this is the link workers open. HTTPS is what makes the microphone and Add to Home Screen work.
+5. Every `git push` to `main` auto-deploys.
+
+### 5. First use
+1. Open the link → **Manager** → create your manager PIN.
+2. Enroll each worker (name + PIN) in the dashboard.
+3. Workers open the same link in **Safari (iPhone) / Chrome (Android)** → Share/Menu → **Add to Home Screen** → tap **Trabajador** → name + PIN → big mic button.
+4. Test a vague log ("la bomba está haciendo un ruido raro") — it should ask which pump, whether it can keep running, and clarify ambiguous hours (engine vs labor).
+
+## Local development
+```bash
+npm install
+cp .env.example .env.local   # fill in keys, or leave blank for demo mode
+npm run dev                  # http://localhost:3000
+npm run build                # production build check
+```
+
+## How it works
+- `src/app/page.tsx` — role picker, worker flow (Nuevo registro / Buscar historial / Mis registros), manager dashboard (alerts, upcoming maintenance, worker enrollment, equipment, CSV). Talks only to `/api/*`; localStorage is used solely in labeled demo mode.
+- `src/lib/server.ts` — server-only: Supabase service-role client (fetch cache disabled so reads are never stale), scrypt PIN hashing, HMAC-signed session cookie, login lockout, row mapping/validation.
+- API routes (all require a session in Supabase mode; manager-only where noted):
+  - `GET /api/session` — mode (supabase/demo), current session, whether manager PIN exists.
+  - `POST /api/auth/login` / `POST /api/auth/logout` — worker name+PIN or manager PIN (first run creates it).
+  - `GET/POST /api/logs` — list/search/filter (`q`, `filter=all|mine|open|urgent|follow`), create (auto-creates/refreshes the equipment record; `loggedBy` comes from the session, never the client).
+  - `PATCH/DELETE /api/logs/[id]` — status updates / delete (manager).
+  - `GET/POST /api/equipment`, `PATCH/DELETE /api/equipment/[id]` (writes manager-only).
+  - `GET/POST /api/workers`, `PATCH/DELETE /api/workers/[id]` (manager; PIN reset/deactivate; hashes never returned).
+  - `GET /api/alerts` — urgent/unsafe open logs, follow-ups due, and maintenance due within 7 days or 25 engine-hours, with counts.
+- `src/app/api/analyze/route.ts` — GPT structured extraction + translation + clarifying questions (login required in Supabase mode, so the OpenAI key can't be abused anonymously); falls back to `src/lib/demoAnalyze.ts` without a key.
+- `src/app/api/transcribe/route.ts` — Whisper Spanish transcription; browser speech recognition is the in-app fallback.
+- `supabase/schema.sql` — `workers`, `equipment`, `logs`, `app_settings` (manager PIN hash), `login_attempts`; RLS on, no public policies.
+- `public/manifest.webmanifest` + icons — PWA install.
+
+## Production hardening (before real crews rely on it)
+Done: authenticated server routes for login/logs/equipment/workers/alerts, scrypt-hashed PINs, signed session cookie, login lockout, RLS locked down.
+Still to do:
+1. Set `MANAGER_SETUP_CODE` (and create the manager PIN immediately after first deploy) so nobody else can claim it.
+2. Multi-operation support: add an `operations` table + `operation_id` on workers/equipment/logs so different ranches' data is isolated (today: one operation per deployment; ranch name is stored on equipment/logs).
+3. Push/SMS alerts for upcoming maintenance (e.g. Twilio) + a daily cron (Vercel Cron) checking `/api/alerts`-style due dates/engine hours.
+4. Offline queue for field use with no signal (service worker + sync on reconnect).
+5. Eval set: 20–30 realistic Spanish logs scored for equipment/problem/urgency/hours extraction accuracy.
