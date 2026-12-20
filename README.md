@@ -1,6 +1,6 @@
 # Agriculture Maintenance Log (standalone)
 
-Spanish voice/text maintenance logs from workers → clarifying questions → structured English records for ranch/farm managers. Worker view (Spanish, name + PIN) and manager dashboard (English, PIN) in one installable PWA.
+Spanish voice/text maintenance logs from workers → clarifying questions → structured English records for ranch/farm managers. Worker view (Spanish, name + PIN) and manager dashboard (English, PIN) in one installable PWA. Clarifying questions and the review summary are read aloud in Spanish (browser text-to-speech, with replay/stop buttons) for workers who cannot read; closed questions also offer tap choices alongside voice/type answers. UI is black/grey with red accents.
 
 **Stack:** Next.js (App Router) · Supabase (Postgres) · OpenAI (Whisper transcription + GPT analysis) · Vercel hosting · GitHub for code.
 

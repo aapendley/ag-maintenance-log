@@ -36,11 +36,72 @@ export default function Home() {
   const [analyzeMode, setAnalyzeMode] = useState(""); const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false); const recRef = useRef<any>(null);
   const [listeningFor, setListeningFor] = useState("note"); // "note" or a clarifying field
+  const [speakingKey, setSpeakingKey] = useState<string | null>(null);
+  const speechGeneration = useRef(0);
+  const speechPrimed = useRef(false);
+  const speechArmed = useRef(false); // set by a tap/mic interaction, for autoplay policies
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [logForm, setLogForm] = useState<any>(null);   // manager editing a log
   const [eqForm, setEqForm] = useState<any>(null);     // manager editing equipment
   const demo = mode === "demo";
+
+
+  function stopSpeech() {
+    speechGeneration.current += 1;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    setSpeakingKey(null);
+  }
+  function primeSpeech() {
+    // iOS/Safari may only allow speechSynthesis after it is first used inside
+    // a user gesture. Analyze/chip/mic taps call this synchronously; the
+    // later auto-read (after the analyze request returns) can then play.
+    speechArmed.current = true;
+    if (speechPrimed.current || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      const primer = new SpeechSynthesisUtterance(".");
+      primer.lang = "es-MX"; primer.volume = 0; primer.rate = 2;
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(primer);
+      speechPrimed.current = true;
+    } catch { /* replay button remains available */ }
+  }
+  function speakSpanish(parts: string[], key: string) {
+    const clean = parts.map(x => x.trim()).filter(Boolean);
+    if (!clean.length) return;
+    if (typeof window === "undefined" || !("speechSynthesis" in window) ||
+        typeof SpeechSynthesisUtterance === "undefined") {
+      setErr("Este navegador no puede leer en voz alta. / This browser cannot read aloud.");
+      return;
+    }
+    stopSpeech();
+    const generation = speechGeneration.current;
+    const synth = window.speechSynthesis;
+    const voices = synth.getVoices();
+    const voice = voices.find(v => /^es[-_](MX|US)$/i.test(v.lang)) ||
+      voices.find(v => /^es([-_]|$)/i.test(v.lang));
+    setSpeakingKey(key);
+    clean.forEach((part, i) => {
+      const utterance = new SpeechSynthesisUtterance(part);
+      utterance.lang = voice?.lang || "es-MX";
+      if (voice) utterance.voice = voice;
+      utterance.rate = 0.92; utterance.pitch = 1;
+      const done = () => {
+        if (i === clean.length - 1 && speechGeneration.current === generation) setSpeakingKey(null);
+      };
+      utterance.onend = done; utterance.onerror = done;
+      synth.speak(utterance);
+    });
+    synth.resume();
+  }
+  const questionSpeech = (q: Analysis["clarifyingQuestions"][number], index?: number) => {
+    const choices = q.choices?.length
+      ? `Opciones: ${q.choices.map(c => c.es).join(". ")}. También puede responder hablando.`
+      : "Responda hablando o escribiendo.";
+    return `${index == null ? "" : `Pregunta ${index + 1}. `}${q.es} ${choices}`;
+  };
+  const reviewSpeech = (a: Analysis) =>
+    `Revise antes de guardar. ${a.summaryEs} Si está bien, toque Guardar registro.`;
 
   async function refresh(asManager = role === "manager") {
     const [l, e, a] = await Promise.all([api("/api/logs"), api("/api/equipment"), api("/api/alerts")]);
@@ -63,6 +124,23 @@ export default function Home() {
   useEffect(() => { if (demo) save("ag-logs", logs); }, [logs, demo]);
   useEffect(() => { if (demo) save("ag-workers", workers); }, [workers, demo]);
   useEffect(() => { if (demo) save("ag-equipment", equipment); }, [equipment, demo]);
+  // Never keep talking over another screen/tab/log detail.
+  useEffect(() => { stopSpeech(); }, [tab, role, selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => stopSpeech(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Workers who cannot read should not have to find a button first: after the
+  // tap that triggered analysis, read every clarifying question (and its tap
+  // choices) in Spanish, or the review summary when there are no questions.
+  useEffect(() => {
+    if (!analysis || !speechArmed.current) return;
+    if (analysis.clarifyingQuestions.length > 0) {
+      speakSpanish([
+        analysis.clarifyingQuestions.length === 1 ? "Tengo una pregunta." : "Tengo preguntas.",
+        ...analysis.clarifyingQuestions.map((q, i) => questionSpeech(q, i)),
+      ], "questions");
+    } else {
+      speakSpanish([reviewSpeech(analysis)], "review");
+    }
+  }, [analysis]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const demoAlerts = useMemo(() => {
     const soon = Date.now() + 7 * 864e5;
@@ -104,11 +182,13 @@ export default function Home() {
     } catch (e: any) { setErr(e.message); }
   }
   async function logout() {
+    stopSpeech();
     if (!demo) await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     setRole("picker"); setMe(null); setTab("login"); setPin(""); setErr(""); setSelectedId(null); setLogForm(null); setEqForm(null); setNotice("");
     if (!demo) { setLogs([]); setEquipment([]); setWorkers([]); setAlertsData(null); }
   }
   async function analyze(extra = answers) {
+    stopSpeech(); primeSpeech();
     setBusy(true); setErr("");
     try {
       const d = await api("/api/analyze", { method: "POST", body: JSON.stringify({ text, answers: extra }) });
@@ -117,6 +197,7 @@ export default function Home() {
     setBusy(false);
   }
   function toggleMic(target = "note") {
+    stopSpeech(); primeSpeech();
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) return setErr("Este navegador no soporta dictado. Use Chrome o Safari, o escriba. / Voice not supported here; use Chrome/Safari or type.");
     if (listening) { recRef.current?.stop(); setListening(false); return; }
@@ -130,6 +211,7 @@ export default function Home() {
     recRef.current = rec; rec.start(); setListening(true); setListeningFor(target); setErr("");
   }
   async function confirmSave() {
+    stopSpeech();
     if (!analysis) return;
     setErr("");
     try {
@@ -250,7 +332,7 @@ export default function Home() {
     const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = "maintenance-logs.csv"; a.click();
   }
 
-  const demoBanner = demo && <div className="card" style={{ borderColor: "#b45309" }}>
+  const demoBanner = demo && <div className="card" style={{ borderColor: "#e5484d" }}>
     <strong>🧪 Demo mode / Modo demo:</strong> no Supabase configured, so data stays in this
     browser only (localStorage) and is not shared between devices. / Sin Supabase: los datos
     se quedan solo en este navegador.</div>;
@@ -277,7 +359,7 @@ export default function Home() {
   const yesNo = (v: boolean | null, en: boolean) => v == null ? "" : v ? (en ? "Yes" : "Sí") : "No";
 
   const equipmentForm = eqForm && (
-    <div className="card" style={{ borderColor: "#1d5c3a" }}>
+    <div className="card" style={{ borderColor: "#e5484d" }}>
       <h3 style={{ marginTop: 0 }}>Edit equipment</h3>
       <div className="formGrid">
         <div><label>Name</label><input value={eqForm.name} onChange={e => setEqForm({ ...eqForm, name: e.target.value })} /></div>
@@ -336,7 +418,7 @@ export default function Home() {
             {l.status === "done" ? "Reopen" : "Mark done"}</button>
         </div>}
       </div>
-      {en && logForm && <div className="card" style={{ borderColor: "#1d5c3a" }}>
+      {en && logForm && <div className="card" style={{ borderColor: "#e5484d" }}>
         <h3 style={{ marginTop: 0 }}>Edit log</h3>
         <div className="formGrid">
           {[["equipment", "Equipment"], ["equipmentType", "Type"], ["ranch", "Ranch"], ["location", "Location"],
@@ -391,25 +473,43 @@ export default function Home() {
         {analyzeMode === "demo" && <p className="muted">Demo analysis (no OPENAI_API_KEY): rule-based, not full translation.</p>}
         {analysis.clarifyingQuestions.length > 0 ? <>
           <h3>{en ? "Clarifying questions" : "Preguntas"}</h3>
-          {analysis.clarifyingQuestions.map(q => <div key={q.field} className="question">
-            <label>{en ? q.en : q.es} <span className="muted">{en ? q.es : q.en}</span></label>
+          {analysis.clarifyingQuestions.map((q, i) => {
+            const isSpeaking = speakingKey === q.field || speakingKey === "questions";
+            return <div key={q.field} className="question">
+            <div className="questionHead">
+              <label>{en ? q.en : q.es} <span className="muted">{en ? q.es : q.en}</span></label>
+              <button type="button" className="secondary speaker"
+                aria-label={isSpeaking ? "Detener lectura / Stop reading" : "Escuchar pregunta / Listen to question"}
+                aria-pressed={isSpeaking}
+                onClick={() => isSpeaking ? stopSpeech() : speakSpanish([questionSpeech(q, i)], q.field)}>
+                {isSpeaking ? "⏹ Detener" : "🔊 Escuchar"}
+              </button>
+            </div>
             {q.choices?.length > 0 && <div className="chips">
               {q.choices.map(c => <button key={c.value} type="button" disabled={busy}
                 className={`chip ${answers[q.field] === c.value ? "selected" : ""}`}
-                onClick={() => { const next = { ...answers, [q.field]: c.value }; setAnswers(next); analyze(next); }}>
+                onClick={() => { stopSpeech(); const next = { ...answers, [q.field]: c.value }; setAnswers(next); analyze(next); }}>
                 {en ? c.en : c.es}<small>{en ? c.es : c.en}</small>
               </button>)}
             </div>}
             <div className="answerRow">
-              <input value={answers[q.field] ?? ""} onChange={e => setAnswers({ ...answers, [q.field]: e.target.value })}
+              <input value={answers[q.field] ?? ""} onChange={e => { stopSpeech(); setAnswers({ ...answers, [q.field]: e.target.value }); }}
                 placeholder={en ? "Or answer by voice / typing…" : "O responda hablando / escribiendo…"} />
               <button type="button" className={`secondary micSmall ${listening && listeningFor === q.field ? "listening" : ""}`}
                 onClick={() => toggleMic(q.field)} aria-label={en ? "Answer by voice" : "Responder hablando"}>🎙️</button>
             </div>
-          </div>)}
-          <button onClick={() => analyze()}>{en ? "Continue" : "Continuar"}</button>
+          </div>; })}
+          <button onClick={() => { stopSpeech(); analyze(); }}>{en ? "Continue" : "Continuar"}</button>
         </> : <>
-          <h3>{en ? "Review before saving" : "Revise antes de guardar"}</h3>
+          <div className="questionHead">
+            <h3>{en ? "Review before saving" : "Revise antes de guardar"}</h3>
+            <button type="button" className="secondary speaker"
+              aria-label={speakingKey === "review" ? "Detener lectura / Stop reading" : "Escuchar resumen / Listen to summary"}
+              aria-pressed={speakingKey === "review"}
+              onClick={() => speakingKey === "review" ? stopSpeech() : speakSpanish([reviewSpeech(analysis)], "review")}>
+              {speakingKey === "review" ? "⏹ Detener" : "🔊 Escuchar"}
+            </button>
+          </div>
           <p><strong>ES:</strong> {analysis.summaryEs}</p><p><strong>EN:</strong> {analysis.summaryEn}</p>
           <p className="muted">{analysis.equipment} · {analysis.urgency} · can run: {String(analysis.canRun)}
             {analysis.engineHours != null && ` · engine ${analysis.engineHours}h`}{analysis.laborHours != null && ` · labor ${analysis.laborHours}h`}
@@ -512,7 +612,7 @@ export default function Home() {
               normalizeEquipmentName(l.equipment) === normalizeEquipmentName(e.name)).length} log(s)</span></span>
           <button className="secondary" onClick={() => setEqForm({ ...e })}>Edit</button></div>)}
         {equipmentForm}
-        {duplicateGroups(equipment).map(group => <div key={group[0].id} className="card" style={{ borderColor: "#b45309" }}>
+        {duplicateGroups(equipment).map(group => <div key={group[0].id} className="card" style={{ borderColor: "#e5484d" }}>
           <strong>Possible duplicates:</strong> {group.map(e => `"${e.name}"${e.ranch ? ` · ${e.ranch}` : ""}`).join("  vs  ")}
           <p className="muted">Same machine logged under variant names? Keep one record and merge the rest into it — all logs move over.</p>
           <div className="row">{group.map(keep =>
