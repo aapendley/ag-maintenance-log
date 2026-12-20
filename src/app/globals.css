@@ -12,3 +12,9 @@ label{font-weight:600;font-size:14px}.row{display:flex;gap:10px;flex-wrap:wrap}.
 .badge.urgent{background:#fbe3e1;color:#8c1d18}.badge.warn{background:#fff3d6;color:#7a5b00}
 .muted{color:#5a6b5e;font-size:14px}.error{color:#b3261e;font-weight:600}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:8px;border-bottom:1px solid #e3ebe2;text-align:left;vertical-align:top}
+.question{margin:14px 0}.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.chip{background:#e7efe6;color:#1d5c3a;border:2px solid transparent;border-radius:999px;padding:12px 18px;font-size:16px;font-weight:600;display:flex;flex-direction:column;align-items:center;gap:1px;min-height:56px;justify-content:center}
+.chip small{font-weight:400;font-size:12px;opacity:.75}
+.chip.selected{background:#1d5c3a;color:#fff;border-color:#14402a}
+.answerRow{display:flex;gap:8px;align-items:flex-start}.answerRow input{flex:1}
+.micSmall{flex:0 0 auto;padding:10px 14px;font-size:20px}.micSmall.listening{background:#b3261e;color:#fff}

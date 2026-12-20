@@ -34,6 +34,7 @@ export default function Home() {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [analyzeMode, setAnalyzeMode] = useState(""); const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false); const recRef = useRef<any>(null);
+  const [listeningFor, setListeningFor] = useState("note"); // "note" or a clarifying field
   const demo = mode === "demo";
 
   async function refresh(asManager = role === "manager") {
@@ -109,15 +110,18 @@ export default function Home() {
     } catch (e: any) { setErr(e.message); }
     setBusy(false);
   }
-  function toggleMic() {
+  function toggleMic(target = "note") {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) return setErr("Este navegador no soporta dictado. Use Chrome o Safari, o escriba. / Voice not supported here; use Chrome/Safari or type.");
     if (listening) { recRef.current?.stop(); setListening(false); return; }
     const rec = new SR(); rec.lang = "es-US"; rec.interimResults = true; rec.continuous = true;
-    rec.onresult = (e: any) => setText(Array.from(e.results).map((r: any) => r[0].transcript).join(" "));
+    rec.onresult = (e: any) => {
+      const said = Array.from(e.results).map((r: any) => r[0].transcript).join(" ");
+      if (target === "note") setText(said); else setAnswers(a => ({ ...a, [target]: said }));
+    };
     rec.onerror = (e: any) => { setListening(false); setErr(e.error === "not-allowed" ? "Micrófono bloqueado: permita el micrófono para esta página (candado junto a la dirección). / Microphone blocked: allow it in site settings." : `Error de micrófono: ${e.error}`); };
     rec.onend = () => setListening(false);
-    recRef.current = rec; rec.start(); setListening(true); setErr("");
+    recRef.current = rec; rec.start(); setListening(true); setListeningFor(target); setErr("");
   }
   async function confirmSave() {
     if (!analysis) return;
@@ -194,7 +198,7 @@ export default function Home() {
       <h2>{en ? "New log" : "Nuevo registro"}</h2>
       <p className="muted">{en ? "Speak or type in Spanish. The agent asks clarifying questions when something is missing."
         : "Hable o escriba en español. Si falta información, la app pregunta."}</p>
-      <button className={`mic ${listening ? "listening" : ""}`} onClick={toggleMic} aria-label="Micrófono">🎙️</button>
+      <button className={`mic ${listening && listeningFor === "note" ? "listening" : ""}`} onClick={() => toggleMic("note")} aria-label="Micrófono">🎙️</button>
       {err && <p className="error">{err}</p>}
       <label>{en ? "Note (Spanish is fine)" : "Nota (en español está bien)"}</label>
       <textarea rows={4} value={text} onChange={e => setText(e.target.value)}
@@ -204,9 +208,21 @@ export default function Home() {
         {analyzeMode === "demo" && <p className="muted">Demo analysis (no OPENAI_API_KEY): rule-based, not full translation.</p>}
         {analysis.clarifyingQuestions.length > 0 ? <>
           <h3>{en ? "Clarifying questions" : "Preguntas"}</h3>
-          {analysis.clarifyingQuestions.map(q => <div key={q.field}>
-            <label>{en ? q.en : q.es}</label>
-            <input value={answers[q.field] ?? ""} onChange={e => setAnswers({ ...answers, [q.field]: e.target.value })} />
+          {analysis.clarifyingQuestions.map(q => <div key={q.field} className="question">
+            <label>{en ? q.en : q.es} <span className="muted">{en ? q.es : q.en}</span></label>
+            {q.choices?.length > 0 && <div className="chips">
+              {q.choices.map(c => <button key={c.value} type="button" disabled={busy}
+                className={`chip ${answers[q.field] === c.value ? "selected" : ""}`}
+                onClick={() => { const next = { ...answers, [q.field]: c.value }; setAnswers(next); analyze(next); }}>
+                {en ? c.en : c.es}<small>{en ? c.es : c.en}</small>
+              </button>)}
+            </div>}
+            <div className="answerRow">
+              <input value={answers[q.field] ?? ""} onChange={e => setAnswers({ ...answers, [q.field]: e.target.value })}
+                placeholder={en ? "Or answer by voice / typing…" : "O responda hablando / escribiendo…"} />
+              <button type="button" className={`secondary micSmall ${listening && listeningFor === q.field ? "listening" : ""}`}
+                onClick={() => toggleMic(q.field)} aria-label={en ? "Answer by voice" : "Responder hablando"}>🎙️</button>
+            </div>
           </div>)}
           <button onClick={() => analyze()}>{en ? "Continue" : "Continuar"}</button>
         </> : <>
