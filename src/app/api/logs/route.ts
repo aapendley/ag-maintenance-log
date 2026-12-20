@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db, isSupabaseConfigured, logToRow, readSession, rowToLog } from "@/lib/server";
+import { db, isSupabaseConfigured, logToRow, readSession, resolveEquipment, rowToLog } from "@/lib/server";
 export const dynamic = "force-dynamic";
 const guard = () => !isSupabaseConfigured
   ? NextResponse.json({ error: "demo mode" }, { status: 409 })
@@ -24,26 +24,19 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const g = guard(); if (g) return g;
   const me = readSession()!;
-  const { analysis, originalText = "" } = await req.json().catch(() => ({}));
+  let { analysis, originalText = "" } = await req.json().catch(() => ({}));
   if (!analysis || typeof analysis !== "object") return NextResponse.json({ error: "analysis required" }, { status: 400 });
 
-  // Auto-create / refresh the equipment record so history and alerts stay current.
+  // Dedupe: "tractor #3" attaches to existing "Tractor 3", canonical spelling kept.
   let equipmentId: string | null = null;
-  const name = String(analysis.equipment || "").trim(), ranch = String(analysis.ranch || "").trim();
-  if (name) {
-    const { data: all } = await db().from("equipment").select("*");
-    const existing = (all ?? []).find((e: any) => e.name.toLowerCase() === name.toLowerCase() && (e.ranch || "").toLowerCase() === ranch.toLowerCase());
-    const patch: any = { name, ranch, type: String(analysis.equipmentType || existing?.type || "") };
-    if (typeof analysis.engineHours === "number") patch.current_engine_hours = analysis.engineHours;
-    if (analysis.nextMaintenanceDate) patch.next_maintenance_date = analysis.nextMaintenanceDate;
-    if (typeof analysis.nextMaintenanceEngineHours === "number") patch.next_maintenance_engine_hours = analysis.nextMaintenanceEngineHours;
-    const q = existing
-      ? db().from("equipment").update(patch).eq("id", existing.id).select().single()
-      : db().from("equipment").insert(patch).select().single();
-    const { data: eq, error } = await q;
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    equipmentId = eq.id;
-  }
+  try {
+    const eq = await resolveEquipment({ name: analysis.equipment, type: analysis.equipmentType,
+      ranch: analysis.ranch, engineHours: analysis.engineHours,
+      nextMaintenanceDate: analysis.nextMaintenanceDate,
+      nextMaintenanceEngineHours: analysis.nextMaintenanceEngineHours });
+    if (eq) { equipmentId = eq.id; analysis = { ...analysis, equipment: eq.name,
+      equipmentType: eq.type || analysis.equipmentType, ranch: eq.ranch || analysis.ranch }; }
+  } catch (e: any) { return NextResponse.json({ error: e.message }, { status: 500 }); }
   const row = logToRow(analysis, me.role === "manager" ? "Manager" : me.name, originalText, equipmentId);
   const { data, error } = await db().from("logs").insert(row).select().single();
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });

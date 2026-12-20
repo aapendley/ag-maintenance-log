@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis, Equipment, LogEntry, Worker } from "@/lib/types";
+import { duplicateGroups, findEquipmentMatch, normalizeEquipmentName } from "@/lib/normalize";
 
 /* Two modes, decided by the server (/api/session):
    - "supabase": real backend. PIN login sets a signed httpOnly cookie; all
@@ -35,6 +36,10 @@ export default function Home() {
   const [analyzeMode, setAnalyzeMode] = useState(""); const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false); const recRef = useRef<any>(null);
   const [listeningFor, setListeningFor] = useState("note"); // "note" or a clarifying field
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [logForm, setLogForm] = useState<any>(null);   // manager editing a log
+  const [eqForm, setEqForm] = useState<any>(null);     // manager editing equipment
   const demo = mode === "demo";
 
   async function refresh(asManager = role === "manager") {
@@ -47,16 +52,17 @@ export default function Home() {
       const s = await api("/api/session");
       setMode(s.mode); setManagerPinSet(s.managerPinSet);
       if (s.mode === "demo") {
-        setLogs(load("ag-logs", [])); setWorkers(load("ag-workers", [])); setManagerPin(load("ag-manager-pin", ""));
+        setLogs(load("ag-logs", [])); setWorkers(load("ag-workers", [])); setEquipment(load("ag-equipment", [])); setManagerPin(load("ag-manager-pin", ""));
       } else if (s.session) { // cookie session survives reloads / home-screen relaunch
         setRole(s.session.role); setMe({ name: s.session.name });
         setTab(s.session.role === "manager" ? "dash" : "new");
         await refresh(s.session.role === "manager");
       }
-    } catch { setMode("demo"); setLogs(load("ag-logs", [])); setWorkers(load("ag-workers", [])); }
+    } catch { setMode("demo"); setLogs(load("ag-logs", [])); setWorkers(load("ag-workers", [])); setEquipment(load("ag-equipment", [])); }
   })(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (demo) save("ag-logs", logs); }, [logs, demo]);
   useEffect(() => { if (demo) save("ag-workers", workers); }, [workers, demo]);
+  useEffect(() => { if (demo) save("ag-equipment", equipment); }, [equipment, demo]);
 
   const demoAlerts = useMemo(() => {
     const soon = Date.now() + 7 * 864e5;
@@ -97,9 +103,9 @@ export default function Home() {
       setManagerPinSet(true); setMe({ name: "Manager" }); setPin(""); setSetupCode(""); setTab("dash"); await refresh(true);
     } catch (e: any) { setErr(e.message); }
   }
-  async function switchRole() {
+  async function logout() {
     if (!demo) await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-    setRole("picker"); setMe(null); setTab("login"); setPin(""); setErr("");
+    setRole("picker"); setMe(null); setTab("login"); setPin(""); setErr(""); setSelectedId(null); setLogForm(null); setEqForm(null); setNotice("");
     if (!demo) { setLogs([]); setEquipment([]); setWorkers([]); setAlertsData(null); }
   }
   async function analyze(extra = answers) {
@@ -128,7 +134,14 @@ export default function Home() {
     setErr("");
     try {
       if (demo) {
-        const entry: LogEntry = { ...analysis, id: crypto.randomUUID(), loggedBy: me?.name ?? "Manager",
+        const match = findEquipmentMatch(equipment, analysis.equipment, analysis.ranch);
+        const eq: Equipment = match ?? { id: crypto.randomUUID(), name: analysis.equipment,
+          type: analysis.equipmentType, ranch: analysis.ranch, currentEngineHours: analysis.engineHours,
+          nextMaintenanceDate: analysis.nextMaintenanceDate,
+          nextMaintenanceEngineHours: analysis.nextMaintenanceEngineHours, createdAt: new Date().toISOString() };
+        if (!match && analysis.equipment) setEquipment([...equipment, eq]);
+        const entry: LogEntry = { ...analysis, equipment: eq.name, ranch: eq.ranch || analysis.ranch,
+          equipmentId: eq.id, id: crypto.randomUUID(), loggedBy: me?.name ?? "Manager",
           createdAt: new Date().toISOString(), status: analysis.parts ? "needs_parts" : "open", originalText: text };
         setLogs([entry, ...logs]);
       } else {
@@ -138,10 +151,62 @@ export default function Home() {
       setText(""); setAnalysis(null); setAnswers({}); setTab(role === "manager" ? "dash" : "history");
     } catch (e: any) { setErr(e.message); }
   }
-  async function setStatus(l: LogEntry, status: LogEntry["status"]) {
-    if (demo) { setLogs(logs.map(x => x.id === l.id ? { ...x, status } : x)); return; }
-    try { await api(`/api/logs/${l.id}`, { method: "PATCH", body: JSON.stringify({ status }) }); await refresh(); }
-    catch (e: any) { setErr(e.message); }
+  const selected = logs.find(l => l.id === selectedId) ?? null;
+  const equipmentFor = (l: LogEntry) =>
+    equipment.find(e => e.id === l.equipmentId) ?? findEquipmentMatch(equipment, l.equipment, l.ranch);
+  async function patchLog(id: string, patch: any) {
+    if (demo) { setLogs(logs.map(x => x.id === id ? { ...x, ...patch } : x)); return; }
+    await api(`/api/logs/${id}`, { method: "PATCH", body: JSON.stringify(patch) });
+    await refresh();
+  }
+  async function saveLogForm() {
+    if (!selected || !logForm) return;
+    setErr("");
+    try {
+      const numOrNull = (v: any) => v === "" || v == null ? null : Number(v);
+      await patchLog(selected.id, { ...logForm,
+        engineHours: numOrNull(logForm.engineHours), laborHours: numOrNull(logForm.laborHours),
+        nextMaintenanceEngineHours: numOrNull(logForm.nextMaintenanceEngineHours),
+        canRun: logForm.canRun === "" ? null : logForm.canRun === "true" });
+      setLogForm(null); setNotice("Log saved.");
+    } catch (e: any) { setErr(e.message); }
+  }
+  async function saveEquipmentForm() {
+    if (!eqForm?.id) return;
+    setErr("");
+    const numOrNull = (v: any) => v === "" || v == null ? null : Number(v);
+    const body = { name: eqForm.name.trim(), type: eqForm.type, ranch: eqForm.ranch,
+      currentEngineHours: numOrNull(eqForm.currentEngineHours),
+      nextMaintenanceDate: eqForm.nextMaintenanceDate,
+      nextMaintenanceEngineHours: numOrNull(eqForm.nextMaintenanceEngineHours) };
+    try {
+      if (demo) {
+        setEquipment(equipment.map(e => e.id === eqForm.id ? { ...e, ...body } : e));
+        setLogs(logs.map(l => l.equipmentId === eqForm.id
+          ? { ...l, equipment: body.name, equipmentType: body.type, ranch: body.ranch } : l));
+      } else {
+        await api(`/api/equipment/${eqForm.id}`, { method: "PATCH", body: JSON.stringify(body) });
+        await refresh();
+      }
+      setEqForm(null); setNotice(`Equipment saved: ${body.name}`);
+    } catch (e: any) { setErr(e.message); }
+  }
+  async function mergeEquipment(keep: Equipment, dup: Equipment) {
+    setErr("");
+    try {
+      if (demo) {
+        setLogs(logs.map(l => l.equipmentId === dup.id
+          ? { ...l, equipmentId: keep.id, equipment: keep.name, ranch: keep.ranch || l.ranch } : l));
+        setEquipment(equipment.filter(e => e.id !== dup.id));
+      } else {
+        const d = await api("/api/equipment/merge", { method: "POST",
+          body: JSON.stringify({ keepId: keep.id, mergeId: dup.id }) });
+        await refresh();
+        setNotice(`Merged "${dup.name}" into "${keep.name}" (${d.logsMoved} log(s) moved).`);
+        return;
+      }
+      setNotice(`Merged "${dup.name}" into "${keep.name}".`);
+    } catch (e: any) { setErr(e.message); }
   }
   async function enrollWorker() {
     if (!name.trim() || pin.length < 4) return setErr("Worker name + PIN of 4+ digits required.");
@@ -160,10 +225,23 @@ export default function Home() {
   }
   async function addEquipment() {
     if (!eqName.trim()) return setErr("Equipment name required.");
-    setErr("");
+    setErr(""); setNotice("");
+    const match = findEquipmentMatch(equipment, eqName, eqRanch);
+    if (match) { // never double-log: open the existing record for editing instead
+      setNotice(`"${eqName.trim()}" already exists as "${match.name}"${match.ranch ? ` · ${match.ranch}` : ""} — editing that record instead of creating a duplicate.`);
+      setEqForm({ ...match }); setEqName(""); return;
+    }
     try {
-      await api("/api/equipment", { method: "POST", body: JSON.stringify({ name: eqName.trim(), type: eqType, ranch: eqRanch }) });
-      setEqName(""); setEqType(""); setEqRanch(""); await refresh();
+      if (demo) setEquipment([...equipment, { id: crypto.randomUUID(), name: eqName.trim(),
+        type: eqType, ranch: eqRanch, currentEngineHours: null, nextMaintenanceDate: "",
+        nextMaintenanceEngineHours: null, createdAt: new Date().toISOString() }]);
+      else {
+        const d = await api("/api/equipment", { method: "POST",
+          body: JSON.stringify({ name: eqName.trim(), type: eqType, ranch: eqRanch }) });
+        if (d.deduplicated) setNotice(`Already existed as "${d.equipment.name}" — no duplicate created.`);
+        await refresh();
+      }
+      setEqName(""); setEqType(""); setEqRanch("");
     } catch (e: any) { setErr(e.message); }
   }
   function downloadCsv() {
@@ -177,21 +255,126 @@ export default function Home() {
     browser only (localStorage) and is not shared between devices. / Sin Supabase: los datos
     se quedan solo en este navegador.</div>;
 
+  // List rows are just summaries: click one to open the whole log.
+  // No status-tagging buttons here (Avery: they added no value).
   const logCard = (l: LogEntry, en: boolean) => (
-    <div className="card" key={l.id}>
-      <span className={`badge ${["high","unsafe"].includes(l.urgency) ? "urgent" : ""}`}>{l.urgency}</span>
-      <span className="badge">{l.status}</span>{l.followUpRequired && <span className="badge warn">follow-up {l.followUpDate}</span>}
-      <h3 style={{ margin: "8px 0 4px" }}>{l.equipment || "—"}{l.ranch ? ` · ${l.ranch}` : ""}</h3>
-      <p style={{ margin: 0 }}>{en ? l.summaryEn : l.summaryEs}</p>
-      <p className="muted">{new Date(l.createdAt).toLocaleString()} · {en ? "Logged by" : "Registrado por"}: {l.loggedBy}
-        {l.engineHours != null && ` · engine ${l.engineHours}h`}{l.laborHours != null && ` · labor ${l.laborHours}h`}
-        {l.nextMaintenanceDate && ` · next service ${l.nextMaintenanceDate}`}
-        {l.nextMaintenanceEngineHours != null && ` · next @ ${l.nextMaintenanceEngineHours}h`}</p>
-      {role === "manager" && <div className="row">
-        {(["open","needs_parts","done"] as const).map(s =>
-          <button key={s} className="secondary" onClick={() => setStatus(l, s)}>{s}</button>)}
-      </div>}
+    <div className="card clickable" key={l.id} role="button" tabIndex={0}
+      onClick={() => { setSelectedId(l.id); setLogForm(null); setNotice(""); }}
+      onKeyDown={e => e.key === "Enter" && setSelectedId(l.id)}>
+      <div className="row" style={{ alignItems: "baseline" }}>
+        <h3 style={{ margin: 0, flex: 3 }}>{l.equipment || "—"}{l.ranch ? ` · ${l.ranch}` : ""}</h3>
+        {["high", "unsafe"].includes(l.urgency) && <span className="badge urgent">{l.urgency}</span>}
+        {l.status === "done" && <span className="badge">✓ {en ? "done" : "terminado"}</span>}
+        <span className="muted" style={{ flex: "0 0 auto" }}>{en ? "View ›" : "Ver ›"}</span>
+      </div>
+      <p style={{ margin: "6px 0 0" }}>{en ? l.summaryEn : l.summaryEs}</p>
+      <p className="muted" style={{ margin: "4px 0 0" }}>{new Date(l.createdAt).toLocaleString()} · {en ? "Logged by" : "Registrado por"}: {l.loggedBy}
+        {l.followUpRequired && ` · ${en ? "follow-up" : "seguimiento"} ${l.followUpDate || ""}`}</p>
     </div>);
+
+  const field = (label: string, value: any) => value === "" || value == null ? null : (
+    <div key={label}><div className="muted">{label}</div><div>{String(value)}</div></div>);
+  const yesNo = (v: boolean | null, en: boolean) => v == null ? "" : v ? (en ? "Yes" : "Sí") : "No";
+
+  const equipmentForm = eqForm && (
+    <div className="card" style={{ borderColor: "#1d5c3a" }}>
+      <h3 style={{ marginTop: 0 }}>Edit equipment</h3>
+      <div className="formGrid">
+        <div><label>Name</label><input value={eqForm.name} onChange={e => setEqForm({ ...eqForm, name: e.target.value })} /></div>
+        <div><label>Type</label><input value={eqForm.type} onChange={e => setEqForm({ ...eqForm, type: e.target.value })} placeholder="tractor, pump…" /></div>
+        <div><label>Ranch</label><input value={eqForm.ranch} onChange={e => setEqForm({ ...eqForm, ranch: e.target.value })} /></div>
+        <div><label>Current engine hours</label><input type="number" value={eqForm.currentEngineHours ?? ""} onChange={e => setEqForm({ ...eqForm, currentEngineHours: e.target.value })} /></div>
+        <div><label>Next maintenance date</label><input type="date" value={eqForm.nextMaintenanceDate ?? ""} onChange={e => setEqForm({ ...eqForm, nextMaintenanceDate: e.target.value })} /></div>
+        <div><label>Next maintenance @ engine hours</label><input type="number" value={eqForm.nextMaintenanceEngineHours ?? ""} onChange={e => setEqForm({ ...eqForm, nextMaintenanceEngineHours: e.target.value })} /></div>
+      </div>
+      <div className="row"><button onClick={saveEquipmentForm}>Save equipment</button>
+      <button className="secondary" onClick={() => setEqForm(null)}>Cancel</button></div>
+      <p className="muted">Renaming updates this machine everywhere. If the new name matches another
+        machine ("Tractor 3" vs "tractor #3"), saving is blocked and you merge them instead.</p>
+    </div>);
+
+  const logDetail = (l: LogEntry, en: boolean) => {
+    const eq = equipmentFor(l);
+    const history = eq ? logs.filter(x => x.id !== l.id &&
+      (x.equipmentId === eq.id || normalizeEquipmentName(x.equipment) === normalizeEquipmentName(eq.name))) : [];
+    return <div>
+      <button className="secondary" onClick={() => { setSelectedId(null); setLogForm(null); }}>
+        ‹ {en ? "Back to list" : "Volver"}</button>
+      <div className="card">
+        <h2 style={{ marginTop: 0 }}>{l.equipment || "—"}{l.ranch ? ` · ${l.ranch}` : ""}</h2>
+        <p className="muted">{new Date(l.createdAt).toLocaleString()} · {en ? "Logged by" : "Registrado por"}: {l.loggedBy}
+          {l.status === "done" ? ` · ✓ ${en ? "done" : "terminado"}` : ""}</p>
+        <p><strong>EN:</strong> {l.summaryEn}</p>
+        <p><strong>ES:</strong> {l.summaryEs}</p>
+        <div className="detailGrid">
+          {field(en ? "Problem (EN)" : "Problema (EN)", l.problemEn)}
+          {field(en ? "Problem (ES)" : "Problema (ES)", l.problemEs)}
+          {field(en ? "Action taken (EN)" : "Acción (EN)", l.actionEn)}
+          {field(en ? "Action taken (ES)" : "Acción (ES)", l.actionEs)}
+          {field(en ? "Equipment type" : "Tipo de equipo", l.equipmentType)}
+          {field(en ? "Location" : "Ubicación", l.location)}
+          {field(en ? "Urgency" : "Urgencia", l.urgency)}
+          {field(en ? "Can it keep running?" : "¿Puede seguir?", yesNo(l.canRun, en))}
+          {field(en ? "Parts used / needed" : "Partes", l.parts)}
+          {field(en ? "Engine hours" : "Horas del motor", l.engineHours)}
+          {field(en ? "Labor hours" : "Horas de trabajo", l.laborHours)}
+          {field(en ? "Follow-up required" : "Seguimiento", l.followUpRequired ? (en ? "Yes" : "Sí") : "")}
+          {field(en ? "Follow-up date" : "Fecha de seguimiento", l.followUpDate)}
+          {field(en ? "Follow-up note" : "Nota de seguimiento", l.followUpNote)}
+          {field(en ? "Standard maintenance" : "Mantenimiento estándar", l.isStandardMaintenance ? (en ? "Yes" : "Sí") : "")}
+          {field(en ? "Next maintenance" : "Próximo mantenimiento", l.nextMaintenanceDate)}
+          {field(en ? "Next maintenance @ hours" : "Próximo @ horas", l.nextMaintenanceEngineHours)}
+        </div>
+        {l.originalText && <><h3>{en ? "Original note" : "Nota original"}</h3>
+          <p className="muted" style={{ whiteSpace: "pre-wrap" }}>“{l.originalText}”</p></>}
+        {en && !logForm && <div className="row">
+          <button onClick={() => setLogForm({ ...l, canRun: l.canRun == null ? "" : String(l.canRun) })}>Edit log</button>
+          {eq && <button className="secondary" onClick={() => setEqForm({ ...eq })}>Edit equipment</button>}
+          <button className="secondary" onClick={async () => {
+            try { await patchLog(l.id, { status: l.status === "done" ? "open" : "done" }); }
+            catch (e: any) { setErr(e.message); } }}>
+            {l.status === "done" ? "Reopen" : "Mark done"}</button>
+        </div>}
+      </div>
+      {en && logForm && <div className="card" style={{ borderColor: "#1d5c3a" }}>
+        <h3 style={{ marginTop: 0 }}>Edit log</h3>
+        <div className="formGrid">
+          {[["equipment", "Equipment"], ["equipmentType", "Type"], ["ranch", "Ranch"], ["location", "Location"],
+            ["summaryEn", "Summary (EN)"], ["summaryEs", "Summary (ES)"],
+            ["problemEn", "Problem (EN)"], ["problemEs", "Problem (ES)"],
+            ["actionEn", "Action (EN)"], ["actionEs", "Action (ES)"], ["parts", "Parts"],
+            ["followUpNote", "Follow-up note"]].map(([k, label]) =>
+            <div key={k}><label>{label}</label>
+              <input value={logForm[k] ?? ""} onChange={e => setLogForm({ ...logForm, [k]: e.target.value })} /></div>)}
+          <div><label>Urgency</label><select value={logForm.urgency}
+            onChange={e => setLogForm({ ...logForm, urgency: e.target.value })}>
+            {["low", "normal", "high", "unsafe"].map(u => <option key={u}>{u}</option>)}</select></div>
+          <div><label>Can it keep running?</label><select value={logForm.canRun}
+            onChange={e => setLogForm({ ...logForm, canRun: e.target.value })}>
+            <option value="">Unknown</option><option value="true">Yes</option><option value="false">No</option></select></div>
+          <div><label>Engine hours</label><input type="number" value={logForm.engineHours ?? ""}
+            onChange={e => setLogForm({ ...logForm, engineHours: e.target.value })} /></div>
+          <div><label>Labor hours</label><input type="number" value={logForm.laborHours ?? ""}
+            onChange={e => setLogForm({ ...logForm, laborHours: e.target.value })} /></div>
+          <div><label>Follow-up date</label><input type="date" value={logForm.followUpDate ?? ""}
+            onChange={e => setLogForm({ ...logForm, followUpDate: e.target.value,
+              followUpRequired: Boolean(e.target.value) || logForm.followUpRequired })} /></div>
+          <div><label>Next maintenance date</label><input type="date" value={logForm.nextMaintenanceDate ?? ""}
+            onChange={e => setLogForm({ ...logForm, nextMaintenanceDate: e.target.value })} /></div>
+          <div><label>Next maintenance @ hours</label><input type="number" value={logForm.nextMaintenanceEngineHours ?? ""}
+            onChange={e => setLogForm({ ...logForm, nextMaintenanceEngineHours: e.target.value })} /></div>
+        </div>
+        <label style={{ display: "block", margin: "8px 0" }}>
+          <input type="checkbox" style={{ width: "auto", marginRight: 8 }} checked={Boolean(logForm.followUpRequired)}
+            onChange={e => setLogForm({ ...logForm, followUpRequired: e.target.checked })} />Follow-up required</label>
+        <div className="row"><button onClick={saveLogForm}>Save log</button>
+        <button className="secondary" onClick={() => setLogForm(null)}>Cancel</button></div>
+      </div>}
+      {en && equipmentForm}
+      {history.length > 0 && <><h2>{en ? `Other logs for ${eq!.name}` : `Otros registros de ${eq!.name}`}</h2>
+        {history.map(x => logCard(x, en))}</>}
+    </div>;
+  };
 
   const newLog = (en: boolean) => (
     <div className="card">
@@ -277,29 +460,31 @@ export default function Home() {
   return <main>
     <div className="row" style={{ alignItems: "center" }}>
       <h1 style={{ flex: 3 }}>{en ? "Manager dashboard" : `Hola, ${me?.name}`}</h1>
-      <button className="secondary" onClick={switchRole}>{en ? "Log out / switch" : "Salir / cambiar"}</button>
+      <button className="secondary" onClick={logout}>{en ? "Log out" : "Salir"}</button>
     </div>
     {demoBanner}
+    {notice && <p className="notice">{notice}</p>}
     {err && tab !== "new" && <p className="error">{err}</p>}
     <div className="tabs">
       {en ? <>
-        <button className={tab === "dash" ? "active" : ""} onClick={() => setTab("dash")}>Dashboard</button>
-        <button className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>History</button>
-        <button className={tab === "new" ? "active" : ""} onClick={() => setTab("new")}>New log</button>
+        <button className={tab === "dash" ? "active" : ""} onClick={() => { setTab("dash"); setSelectedId(null); }}>Dashboard</button>
+        <button className={tab === "history" ? "active" : ""} onClick={() => { setTab("history"); setSelectedId(null); }}>History</button>
+        <button className={tab === "new" ? "active" : ""} onClick={() => { setTab("new"); setSelectedId(null); }}>New log</button>
       </> : <>
-        <button className={tab === "new" ? "active" : ""} onClick={() => setTab("new")}>Nuevo registro</button>
-        <button className={tab === "history" ? "active" : ""} onClick={() => { setTab("history"); setFilter("all"); }}>Buscar historial</button>
-        <button className={tab === "mine" ? "active" : ""} onClick={() => { setTab("mine"); setFilter("mine"); }}>Mis registros</button>
+        <button className={tab === "new" ? "active" : ""} onClick={() => { setTab("new"); setSelectedId(null); }}>Nuevo registro</button>
+        <button className={tab === "history" ? "active" : ""} onClick={() => { setTab("history"); setFilter("all"); setSelectedId(null); }}>Buscar historial</button>
+        <button className={tab === "mine" ? "active" : ""} onClick={() => { setTab("mine"); setFilter("mine"); setSelectedId(null); }}>Mis registros</button>
       </>}
     </div>
 
+    {selected ? logDetail(selected, en) : <>
     {en && tab === "dash" && <>
       <div className="card"><h2>⚠️ Needs attention ({alertLogs.length + maintenanceDue.length})</h2>
         <p className="muted">Urgent/unsafe, follow-ups due, and maintenance due within 7 days or 25 engine-hours.</p>
         {alertLogs.length === 0 && maintenanceDue.length === 0 ? <p>Nothing due. 🎉</p> : <>
           {maintenanceDue.map(e => <p key={e.id}>🔧 <strong>{e.name}</strong>{e.ranch ? ` · ${e.ranch}` : ""}
             {e.nextMaintenanceDate && ` — service due ${e.nextMaintenanceDate}`}
-            {e.nextMaintenanceEngineHours != null && ` — next @ ${e.nextMaintenanceEngineHours}h (now ${e.currentEngineHours ?? "?"}h)`}</p>)}
+            {e.nextMaintenanceEngineHours != null && ` — next @ ${e.nextMaintenanceEngineHours}h (now ${e.currentEngineHours ?? "?"}h)`}{" "}<button className="secondary" style={{ padding: "4px 10px" }} onClick={() => setEqForm({ ...e })}>Edit</button></p>)}
           {alertLogs.map(l => logCard(l, true))}</>}</div>
       <div className="card"><h2>Workers</h2>
         <div className="row"><input placeholder="Name" value={name} onChange={e => setName(e.target.value)} />
@@ -309,17 +494,33 @@ export default function Home() {
           workers.map(w => <div className="row" key={w.id} style={{ alignItems: "center" }}>
             <span style={{ flex: 3 }}>{w.name}{w.active === false ? " (inactive)" : ""}</span>
             <button className="secondary" onClick={() => removeWorker(w)}>Remove</button></div>)}</div>
-      {!demo && <div className="card"><h2>Equipment</h2>
+      <div className="card"><h2>Equipment</h2>
         <div className="row"><input placeholder="Name (Tractor 3)" value={eqName} onChange={e => setEqName(e.target.value)} />
         <input placeholder="Type (tractor, pump…)" value={eqType} onChange={e => setEqType(e.target.value)} />
         <input placeholder="Ranch" value={eqRanch} onChange={e => setEqRanch(e.target.value)} /></div>
         <button onClick={addEquipment}>Add equipment</button>
-        <p className="muted">Equipment is also auto-created when a log names it.</p>
-        {equipment.map(e => <p key={e.id} style={{ margin: "4px 0" }}><strong>{e.name}</strong>
-          {e.type ? ` · ${e.type}` : ""}{e.ranch ? ` · ${e.ranch}` : ""}
-          {e.currentEngineHours != null && ` · ${e.currentEngineHours}h`}
-          {e.nextMaintenanceDate && ` · next ${e.nextMaintenanceDate}`}
-          {e.nextMaintenanceEngineHours != null && ` · next @ ${e.nextMaintenanceEngineHours}h`}</p>)}</div>}
+        <p className="muted">Equipment is also auto-created when a log names it. Name variants
+          ("Tractor 3" / "tractor #3" / "Bomba dos") attach to the existing machine instead of duplicating it.</p>
+        {equipment.length === 0 && <p className="muted">No equipment yet.</p>}
+        {equipment.map(e => <div className="row" key={e.id} style={{ alignItems: "center" }}>
+          <span style={{ flex: 3 }}><strong>{e.name}</strong>
+            {e.type ? ` · ${e.type}` : ""}{e.ranch ? ` · ${e.ranch}` : ""}
+            {e.currentEngineHours != null && ` · ${e.currentEngineHours}h`}
+            {e.nextMaintenanceDate && ` · next ${e.nextMaintenanceDate}`}
+            {e.nextMaintenanceEngineHours != null && ` · next @ ${e.nextMaintenanceEngineHours}h`}
+            <span className="muted"> · {logs.filter(l => l.equipmentId === e.id ||
+              normalizeEquipmentName(l.equipment) === normalizeEquipmentName(e.name)).length} log(s)</span></span>
+          <button className="secondary" onClick={() => setEqForm({ ...e })}>Edit</button></div>)}
+        {equipmentForm}
+        {duplicateGroups(equipment).map(group => <div key={group[0].id} className="card" style={{ borderColor: "#b45309" }}>
+          <strong>Possible duplicates:</strong> {group.map(e => `"${e.name}"${e.ranch ? ` · ${e.ranch}` : ""}`).join("  vs  ")}
+          <p className="muted">Same machine logged under variant names? Keep one record and merge the rest into it — all logs move over.</p>
+          <div className="row">{group.map(keep =>
+            <button key={keep.id} className="secondary" onClick={async () => {
+              for (const dup of group.filter(x => x.id !== keep.id)) await mergeEquipment(keep, dup);
+            }}>Keep "{keep.name}"{keep.ranch ? ` · ${keep.ranch}` : ""}, merge others</button>)}</div>
+        </div>)}
+      </div>
       <button className="secondary" onClick={downloadCsv}>Download CSV</button>
       <h2>Recent logs</h2>{logs.slice(0, 10).map(l => logCard(l, true))}
     </>}
@@ -335,5 +536,10 @@ export default function Home() {
       {visible.length === 0 ? <p className="muted">{en ? "No logs found." : "No se encontraron registros."}</p>
         : visible.map(l => logCard(l, en))}
     </>}
+    </>}
+    <div style={{ marginTop: 28, textAlign: "center" }}>
+      <button className="secondary" onClick={logout}>{en ? "Log out" : "Salir"}</button>
+      <p className="muted">{en ? `Signed in as ${me?.name ?? "Manager"}` : `Sesión: ${me?.name}`}</p>
+    </div>
   </main>;
 }

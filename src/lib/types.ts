@@ -15,7 +15,7 @@ export interface Analysis {
   summaryEs: string; summaryEn: string; clarifyingQuestions: ClarifyingQuestion[];
 }
 export interface LogEntry extends Analysis {
-  id: string; loggedBy: string; createdAt: string; status: LogStatus; originalText: string;
+  id: string; equipmentId?: string | null; loggedBy: string; createdAt: string; status: LogStatus; originalText: string;
 }
 export interface Worker { id: string; name: string; pin: string; }
 export interface WorkerPublic { id: string; name: string; active: boolean; createdAt: string; }

@@ -62,9 +62,10 @@ npm run build                # production build check
 - API routes (all require a session in Supabase mode; manager-only where noted):
   - `GET /api/session` — mode (supabase/demo), current session, whether manager PIN exists.
   - `POST /api/auth/login` / `POST /api/auth/logout` — worker name+PIN or manager PIN (first run creates it).
-  - `GET/POST /api/logs` — list/search/filter (`q`, `filter=all|mine|open|urgent|follow`), create (auto-creates/refreshes the equipment record; `loggedBy` comes from the session, never the client).
+  - `GET/POST /api/logs` — list/search/filter (`q`, `filter=all|mine|open|urgent|follow`), create (equipment deduped by normalized name — "Tractor 3" = "tractor #3" = "Bomba dos" — and auto-created/refreshed; `loggedBy` comes from the session, never the client).
   - `PATCH/DELETE /api/logs/[id]` — status updates / delete (manager).
-  - `GET/POST /api/equipment`, `PATCH/DELETE /api/equipment/[id]` (writes manager-only).
+  - `GET/POST /api/equipment` (POST dedupes, returns `deduplicated:true`), `PATCH/DELETE /api/equipment/[id]` (rename colliding with another machine → 409), `POST /api/equipment/merge` (move logs to kept record, delete duplicate). Writes manager-only.
+  - `PATCH /api/logs/[id]` — manager edits any log fields from the detail view; equipment renames re-run dedupe. Status changes (Mark done/Reopen) live only in log detail, not list rows.
   - `GET/POST /api/workers`, `PATCH/DELETE /api/workers/[id]` (manager; PIN reset/deactivate; hashes never returned).
   - `GET /api/alerts` — urgent/unsafe open logs, follow-ups due, and maintenance due within 7 days or 25 engine-hours, with counts.
 - `src/app/api/analyze/route.ts` — GPT structured extraction + translation + clarifying questions (login required in Supabase mode, so the OpenAI key can't be abused anonymously); falls back to `src/lib/demoAnalyze.ts` without a key.

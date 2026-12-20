@@ -71,3 +71,7 @@ create table if not exists login_attempts (
 alter table app_settings enable row level security;
 alter table login_attempts enable row level security;
 -- No policies on purpose: only the server (service role) can read/write these.
+
+-- The server role needs table privileges too (RLS alone is not a grant).
+-- Public/anon still get nothing: no policies, no grants to them.
+grant all on table workers, equipment, logs, app_settings, login_attempts to service_role;

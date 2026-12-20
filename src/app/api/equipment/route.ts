@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { date, db, isSupabaseConfigured, num, readSession, rowToEquipment, str } from "@/lib/server";
+import { date, db, isSupabaseConfigured, num, readSession, resolveEquipment, rowToEquipment, str } from "@/lib/server";
 export const dynamic = "force-dynamic";
 const anyGuard = () => !isSupabaseConfigured ? NextResponse.json({ error: "demo mode" }, { status: 409 })
   : !readSession() ? NextResponse.json({ error: "login required" }, { status: 401 }) : null;
@@ -19,7 +19,14 @@ export async function POST(req: NextRequest) {
   const row = { name: str(b.name, 200).trim(), type: str(b.type, 100), ranch: str(b.ranch, 200),
     current_engine_hours: num(b.currentEngineHours), next_maintenance_date: date(b.nextMaintenanceDate),
     next_maintenance_engine_hours: num(b.nextMaintenanceEngineHours) };
-  const { data, error } = await db().from("equipment").insert(row).select().single();
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  return NextResponse.json({ equipment: rowToEquipment(data) }, { status: 201 });
+  try {
+    const before = (await db().from("equipment").select("id")).data?.length ?? 0;
+    const eq = await resolveEquipment({ name: row.name, type: row.type, ranch: row.ranch,
+      engineHours: row.current_engine_hours, nextMaintenanceDate: row.next_maintenance_date ?? "",
+      nextMaintenanceEngineHours: row.next_maintenance_engine_hours });
+    const { data } = await db().from("equipment").select("*").eq("id", eq!.id).single();
+    const deduplicated = ((await db().from("equipment").select("id")).data?.length ?? 0) === before;
+    return NextResponse.json({ equipment: rowToEquipment(data), deduplicated },
+      { status: deduplicated ? 200 : 201 });
+  } catch (e: any) { return NextResponse.json({ error: e.message }, { status: 500 }); }
 }

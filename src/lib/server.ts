@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { cookies } from "next/headers";
+import { findEquipmentMatch } from "./normalize";
 
 /* Server-only helpers. Never import this file into a client component:
    it reads SUPABASE_SERVICE_ROLE_KEY, which bypasses row-level security.
@@ -111,7 +112,7 @@ export function logToRow(a: any, loggedBy: string, originalText: string, equipme
 }
 export function rowToLog(r: any) {
   return {
-    id: r.id, loggedBy: r.logged_by, createdAt: r.created_at, status: r.status, originalText: r.original_text,
+    id: r.id, equipmentId: r.equipment_id ?? null, loggedBy: r.logged_by, createdAt: r.created_at, status: r.status, originalText: r.original_text,
     equipment: r.equipment_name, equipmentType: r.equipment_type, ranch: r.ranch,
     problemEs: r.problem_es, problemEn: r.problem_en, location: r.location, urgency: r.urgency,
     actionEs: r.action_es, actionEn: r.action_en, parts: r.parts, canRun: r.can_run,
@@ -129,3 +130,37 @@ export function rowToEquipment(r: any) {
   };
 }
 export { str, num, date };
+
+/* ---------- Equipment dedupe: attach to existing machine, never double-log ---------- */
+export async function resolveEquipment(input: {
+  name: string; type?: string; ranch?: string;
+  engineHours?: number | null; nextMaintenanceDate?: string;
+  nextMaintenanceEngineHours?: number | null;
+}): Promise<{ id: string; name: string; type: string; ranch: string } | null> {
+  const name = str(input.name, 200).trim();
+  if (!name) return null;
+  const ranch = str(input.ranch, 200).trim();
+  const { data: all, error: listErr } = await db().from("equipment").select("*")
+    .order("created_at", { ascending: true });
+  if (listErr) throw new Error(listErr.message);
+  const existing = findEquipmentMatch(all ?? [], name, ranch);
+  const patch: any = {};
+  // Canonical spelling wins: keep the existing record's name/ranch so history
+  // does not fragment into "Tractor 3" vs "tractor #3".
+  if (!existing) { patch.name = name; patch.ranch = ranch; }
+  else if (!existing.ranch && ranch) patch.ranch = ranch;
+  const type = str(input.type, 100).trim();
+  if (type && type !== existing?.type) patch.type = type;
+  if (typeof input.engineHours === "number") patch.current_engine_hours = input.engineHours;
+  if (date(input.nextMaintenanceDate)) patch.next_maintenance_date = date(input.nextMaintenanceDate);
+  if (typeof input.nextMaintenanceEngineHours === "number")
+    patch.next_maintenance_engine_hours = input.nextMaintenanceEngineHours;
+  const q = existing
+    ? (Object.keys(patch).length
+        ? db().from("equipment").update(patch).eq("id", existing.id).select().single()
+        : Promise.resolve({ data: existing, error: null }))
+    : db().from("equipment").insert(patch).select().single();
+  const { data, error } = await q;
+  if (error) throw new Error(error.message);
+  return { id: data.id, name: data.name, type: data.type ?? "", ranch: data.ranch ?? "" };
+}
