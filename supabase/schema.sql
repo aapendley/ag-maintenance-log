@@ -13,15 +13,20 @@ create table if not exists workers (
 
 create table if not exists equipment (
   id uuid primary key default gen_random_uuid(),
-  name text not null,                   -- e.g. "Tractor 3", "Bomba 2"
+  name text not null,                   -- specific unit, e.g. "Tractor 3", "Bomba 2" (never just "tractor")
   type text not null default '',        -- tractor, harvester, pump, irrigation/pivot, truck, atv/utv, implement, sprayer, loader, generator, well, trailer
   ranch text not null default '',
+  serial_number text not null default '', -- serial / unit ID, when known
   current_engine_hours numeric,
   next_maintenance_date date,
   next_maintenance_engine_hours numeric,
   created_at timestamptz not null default now(),
   unique (name, ranch)
 );
+-- Migration for databases created before serial support (safe to re-run):
+alter table equipment add column if not exists serial_number text not null default '';
+create index if not exists equipment_serial_idx on equipment (serial_number)
+  where serial_number <> '';
 
 create table if not exists logs (
   id uuid primary key default gen_random_uuid(),

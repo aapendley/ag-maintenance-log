@@ -2,6 +2,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis, Equipment, LogEntry, Worker } from "@/lib/types";
 import { duplicateGroups, findEquipmentMatch, normalizeEquipmentName } from "@/lib/normalize";
+import { isSpecificEquipmentName, normalizeSerial, resolveEquipmentIdentity } from "@/lib/equipmentIdentity";
+import { MicToggle } from "@/lib/micToggle";
+import { AudioRecorder, audioExtension, pickRecorderMime, prefersRecorderPath } from "@/lib/audioRecorder";
 
 /* Two modes, decided by the server (/api/session):
    - "supabase": real backend. PIN login sets a signed httpOnly cookie; all
@@ -31,14 +34,25 @@ export default function Home() {
   const [name, setName] = useState(""); const [pin, setPin] = useState(""); const [setupCode, setSetupCode] = useState("");
   const [err, setErr] = useState("");
   const [eqName, setEqName] = useState(""); const [eqType, setEqType] = useState(""); const [eqRanch, setEqRanch] = useState("");
+  const [eqSerial, setEqSerial] = useState("");
   const [text, setText] = useState(""); const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [analyzeMode, setAnalyzeMode] = useState(""); const [busy, setBusy] = useState(false);
-  const [listening, setListening] = useState(false); const recRef = useRef<any>(null);
+  const [listening, setListening] = useState(false); // browser dictation
+  const [recording, setRecording] = useState(false); // MediaRecorder (iOS/PWA)
+  const [transcribingFor, setTranscribingFor] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState("");
+  const [transcriptionConfigured, setTranscriptionConfigured] = useState<boolean | null>(null);
+  const micRef = useRef<MicToggle | null>(null);
+  const recorderRef = useRef<AudioRecorder | null>(null);
   const [listeningFor, setListeningFor] = useState("note"); // "note" or a clarifying field
   const [speakingKey, setSpeakingKey] = useState<string | null>(null);
+  const [soundOn, setSoundOn] = useState(false); // verified by an audible test phrase
+  const [speechError, setSpeechError] = useState("");
+  const [listenSeconds, setListenSeconds] = useState(0);
+  const listenStartedAt = useRef(0);
   const speechGeneration = useRef(0);
-  const speechPrimed = useRef(false);
+  const speechTimers = useRef<any[]>([]);
   const speechArmed = useRef(false); // set by a tap/mic interaction, for autoplay policies
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
@@ -49,50 +63,99 @@ export default function Home() {
 
   function stopSpeech() {
     speechGeneration.current += 1;
+    speechTimers.current.forEach(t => clearTimeout(t)); speechTimers.current = [];
     if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
     setSpeakingKey(null);
   }
+  const speechSupported = () => typeof window !== "undefined" &&
+    "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
   function primeSpeech() {
-    // iOS/Safari may only allow speechSynthesis after it is first used inside
-    // a user gesture. Analyze/chip/mic taps call this synchronously; the
-    // later auto-read (after the analyze request returns) can then play.
+    // Best-effort unlock inside a user gesture (Analyze/chip/mic tap).
+    // NOTE: a silent primer alone did NOT reliably unlock iOS Safari or
+    // desktop Chrome in live testing, so this only arms auto-read; the
+    // explicit "Activar sonido" button (audible test phrase, verified via
+    // onstart) is the dependable path, and failures surface visibly.
     speechArmed.current = true;
-    if (speechPrimed.current || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    if (!speechSupported()) return;
     try {
-      const primer = new SpeechSynthesisUtterance(".");
-      primer.lang = "es-MX"; primer.volume = 0; primer.rate = 2;
-      window.speechSynthesis.resume();
-      window.speechSynthesis.speak(primer);
-      speechPrimed.current = true;
-    } catch { /* replay button remains available */ }
+      const synth = window.speechSynthesis;
+      synth.getVoices(); // kick off async voice loading in Chrome
+      synth.resume();
+    } catch { /* explicit sound button remains */ }
   }
-  function speakSpanish(parts: string[], key: string) {
+  /** Speak Spanish parts, with the two live-failure fixes:
+      1) cancel() then speak() in the same tick is dropped by Chrome —
+         wait a beat after cancelling before queueing utterances.
+      2) blocked/failed speech used to fail silently — onstart verifies
+         sound actually started (sets soundOn); onerror or a no-start
+         watchdog retries once with the default voice, then shows a
+         visible error with the Activar sonido / Escuchar path. */
+  function speakSpanish(parts: string[], key: string, attempt = 0) {
     const clean = parts.map(x => x.trim()).filter(Boolean);
     if (!clean.length) return;
-    if (typeof window === "undefined" || !("speechSynthesis" in window) ||
-        typeof SpeechSynthesisUtterance === "undefined") {
-      setErr("Este navegador no puede leer en voz alta. / This browser cannot read aloud.");
+    if (!speechSupported()) {
+      setSpeechError("Este navegador no puede leer en voz alta. Use Chrome o Safari. / This browser cannot read aloud. Use Chrome or Safari.");
       return;
     }
     stopSpeech();
     const generation = speechGeneration.current;
     const synth = window.speechSynthesis;
-    const voices = synth.getVoices();
-    const voice = voices.find(v => /^es[-_](MX|US)$/i.test(v.lang)) ||
-      voices.find(v => /^es([-_]|$)/i.test(v.lang));
-    setSpeakingKey(key);
-    clean.forEach((part, i) => {
-      const utterance = new SpeechSynthesisUtterance(part);
-      utterance.lang = voice?.lang || "es-MX";
-      if (voice) utterance.voice = voice;
-      utterance.rate = 0.92; utterance.pitch = 1;
-      const done = () => {
-        if (i === clean.length - 1 && speechGeneration.current === generation) setSpeakingKey(null);
-      };
-      utterance.onend = done; utterance.onerror = done;
-      synth.speak(utterance);
-    });
-    synth.resume();
+    setSpeakingKey(key); setSpeechError("");
+    let started = false;
+    const timer = setTimeout(() => {
+      if (speechGeneration.current !== generation) return;
+      const voices = synth.getVoices();
+      const voice = attempt > 0 ? undefined // retry: browser default voice
+        : voices.find(v => /^es[-_](MX|US)$/i.test(v.lang)) ||
+          voices.find(v => /^es([-_]|$)/i.test(v.lang));
+      clean.forEach((part, i) => {
+        const utterance = new SpeechSynthesisUtterance(part);
+        utterance.lang = voice?.lang || "es-MX";
+        if (voice) utterance.voice = voice;
+        utterance.rate = 0.92; utterance.pitch = 1; utterance.volume = 1;
+        utterance.onstart = () => {
+          if (speechGeneration.current !== generation) return;
+          started = true; setSoundOn(true); setSpeechError("");
+        };
+        utterance.onend = () => {
+          if (i === clean.length - 1 && speechGeneration.current === generation)
+            setSpeakingKey(null);
+        };
+        utterance.onerror = (e: any) => {
+          if (speechGeneration.current !== generation) return;
+          const code = String(e?.error ?? "unknown");
+          if (code === "interrupted" || code === "canceled") return; // our own stop
+          if (!started && attempt === 0) { speakSpanish(clean, key, 1); return; }
+          setSpeakingKey(null); setSoundOn(false);
+          setSpeechError(`No se pudo reproducir el sonido (${code}). Toque "Activar sonido" y revise el volumen. / Sound was blocked (${code}). Tap "Turn sound on" and check volume.`);
+        };
+        synth.speak(utterance);
+      });
+      synth.resume();
+      // Watchdog: queued but never started = autoplay policy blocked it.
+      const watchdog = setTimeout(() => {
+        if (speechGeneration.current !== generation || started) return;
+        if (synth.speaking || synth.pending) return; // slow voice load, leave it
+        if (attempt === 0) { speakSpanish(clean, key, 1); return; }
+        setSpeakingKey(null); setSoundOn(false);
+        setSpeechError('El navegador bloqueó el sonido. Toque "Activar sonido" para escucharlo. / The browser blocked sound. Tap "Turn sound on" to hear it.');
+      }, 1800);
+      speechTimers.current.push(watchdog);
+    }, 90); // let Chrome finish cancel() before speak()
+    speechTimers.current.push(timer);
+  }
+  /** Explicit sound-on priming: speaks an audible test phrase inside the
+      tap gesture (the only reliable iOS Safari unlock) and verifies it
+      via onstart. If questions/review are waiting, reads those instead. */
+  function enableSound() {
+    speechArmed.current = true;
+    if (analysis?.clarifyingQuestions.length) {
+      speakSpanish([
+        analysis.clarifyingQuestions.length === 1 ? "Tengo una pregunta." : "Tengo preguntas.",
+        ...analysis.clarifyingQuestions.map((q, i) => questionSpeech(q, i)),
+      ], "questions");
+    } else if (analysis) speakSpanish([reviewSpeech(analysis)], "review");
+    else speakSpanish(["Sonido activado. Las preguntas se leerán en voz alta."], "sound-test");
   }
   const questionSpeech = (q: Analysis["clarifyingQuestions"][number], index?: number) => {
     const choices = q.choices?.length
@@ -112,6 +175,7 @@ export default function Home() {
     try {
       const s = await api("/api/session");
       setMode(s.mode); setManagerPinSet(s.managerPinSet);
+      setTranscriptionConfigured(Boolean(s.voiceTranscriptionConfigured));
       if (s.mode === "demo") {
         setLogs(load("ag-logs", [])); setWorkers(load("ag-workers", [])); setEquipment(load("ag-equipment", [])); setManagerPin(load("ag-manager-pin", ""));
       } else if (s.session) { // cookie session survives reloads / home-screen relaunch
@@ -125,8 +189,8 @@ export default function Home() {
   useEffect(() => { if (demo) save("ag-workers", workers); }, [workers, demo]);
   useEffect(() => { if (demo) save("ag-equipment", equipment); }, [equipment, demo]);
   // Never keep talking over another screen/tab/log detail.
-  useEffect(() => { stopSpeech(); }, [tab, role, selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => stopSpeech(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { stopSpeech(); stopVoiceInput(); }, [tab, role, selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { stopSpeech(); stopVoiceInput(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Workers who cannot read should not have to find a button first: after the
   // tap that triggered analysis, read every clarifying question (and its tap
   // choices) in Spanish, or the review summary when there are no questions.
@@ -141,6 +205,24 @@ export default function Home() {
       speakSpanish([reviewSpeech(analysis)], "review");
     }
   }, [analysis]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Visible listening timer for every mic (main + per-question).
+  useEffect(() => {
+    if (!listening && !recording) { setListenSeconds(0); return; }
+    listenStartedAt.current = Date.now();
+    const id = setInterval(() =>
+      setListenSeconds(Math.floor((Date.now() - listenStartedAt.current) / 1000)), 250);
+    return () => clearInterval(id);
+  }, [listening, recording, listeningFor]);
+  // Chrome loads voices asynchronously; warm the list so the first
+  // read-aloud can pick a Spanish voice instead of failing silently.
+  useEffect(() => {
+    if (!speechSupported()) return;
+    const synth = window.speechSynthesis;
+    synth.getVoices();
+    const warm = () => synth.getVoices();
+    synth.addEventListener?.("voiceschanged", warm);
+    return () => synth.removeEventListener?.("voiceschanged", warm);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const demoAlerts = useMemo(() => {
     const soon = Date.now() + 7 * 864e5;
@@ -182,47 +264,159 @@ export default function Home() {
     } catch (e: any) { setErr(e.message); }
   }
   async function logout() {
-    stopSpeech();
+    stopSpeech(); stopVoiceInput();
     if (!demo) await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     setRole("picker"); setMe(null); setTab("login"); setPin(""); setErr(""); setSelectedId(null); setLogForm(null); setEqForm(null); setNotice("");
     if (!demo) { setLogs([]); setEquipment([]); setWorkers([]); setAlertsData(null); }
   }
   async function analyze(extra = answers) {
-    stopSpeech(); primeSpeech();
+    stopSpeech(); stopVoiceInput(); primeSpeech();
     setBusy(true); setErr("");
     try {
-      const d = await api("/api/analyze", { method: "POST", body: JSON.stringify({ text, answers: extra }) });
+      const d = await api("/api/analyze", { method: "POST", body: JSON.stringify({
+        text, answers: extra,
+        knownEquipment: equipment.map(e => ({ id: e.id, name: e.name, type: e.type,
+          ranch: e.ranch, serialNumber: e.serialNumber ?? "" })),
+      }) });
       setAnalysis(d.analysis); setAnalyzeMode(d.mode);
     } catch (e: any) { setErr(e.message); }
     setBusy(false);
   }
+  function mic(): MicToggle {
+    micRef.current ??= new MicToggle({
+      createRecognition: () => {
+        const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+        if (!SR) throw new Error("not-supported");
+        return new SR();
+      },
+      onState: (on, target) => { setListening(on); if (on) setListeningFor(target); },
+      onResult: (target, said) => {
+        if (target === "note") setText(said);
+        else setAnswers(a => ({ ...a, [target]: said }));
+      },
+      onError: code => setErr(
+        code === "not-supported"
+          ? "Este navegador no soporta dictado. Use Chrome o Safari, o escriba. / Voice not supported here; use Chrome/Safari or type."
+          : code === "not-allowed" || code === "service-not-allowed"
+            ? "Micrófono bloqueado: permita el micrófono para esta página (candado junto a la dirección). / Microphone blocked: allow it in site settings."
+            : `Error de micrófono / Microphone error: ${code}. Toque el micrófono para intentar otra vez.`),
+      timeoutMs: 60_000, // forgotten sessions stop themselves after a minute
+    });
+    return micRef.current;
+  }
+  function recorder(): AudioRecorder {
+    recorderRef.current ??= new AudioRecorder({
+      getUserMedia: () => navigator.mediaDevices.getUserMedia({ audio: true }),
+      createRecorder: stream => {
+        const MR = (window as any).MediaRecorder;
+        if (!MR) throw new Error("recorder-not-supported");
+        const mime = pickRecorderMime(t => MR.isTypeSupported?.(t));
+        return new MR(stream, mime ? { mimeType: mime } : undefined);
+      },
+      onState: (on, target) => { setRecording(on); if (on) setListeningFor(target); },
+      onBlob: (target, blob) => { void transcribeBlob(target, blob); },
+      onError: code => setErr(
+        /NotAllowed|Permission|mic-denied/i.test(code)
+          ? "Micrófono bloqueado: permita el micrófono para esta app (iPhone: Ajustes → Safari → Micrófono; o el candado junto a la dirección). / Microphone blocked: allow it for this app (iPhone: Settings → Safari → Microphone)."
+          : code === "empty-recording"
+            ? "No se grabó audio. Toque el micrófono, hable y toque otra vez para parar. / No audio recorded. Tap the mic, speak, tap again to stop."
+            : `Error de grabación / Recording error: ${code}. Escribir también funciona. / Typing also works.`),
+      timeoutMs: 60_000,
+    });
+    return recorderRef.current;
+  }
+  async function transcribeBlob(target: string, blob: Blob) {
+    setTranscribingFor(target); setErr("");
+    try {
+      const form = new FormData();
+      form.append("file", blob, `audio.${audioExtension(blob.type)}`);
+      const r = await fetch("/api/transcribe", { method: "POST", body: form });
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 501 || d.code === "transcription_not_configured") {
+        setTranscriptionConfigured(false);
+        setVoiceNotice("La transcripción de voz necesita configuración (GROQ_API_KEY gratis u OPENAI_API_KEY). Por ahora escriba o toque una opción — eso sí funciona. / Voice transcription needs setup (free GROQ_API_KEY or OPENAI_API_KEY). For now type or tap a choice — those work.");
+        return;
+      }
+      if (!r.ok) throw new Error(d.error || `Transcription failed (${r.status})`);
+      const said = String(d.text ?? "").trim();
+      if (!said) { setErr("No se entendió el audio. Intente otra vez o escriba. / Audio was not understood. Try again or type."); return; }
+      if (target === "note") setText(said);
+      else setAnswers(a => ({ ...a, [target]: said }));
+    } catch (e: any) {
+      setErr(`No se pudo transcribir / Could not transcribe: ${e.message}. Escribir también funciona. / Typing also works.`);
+    } finally { setTranscribingFor(null); }
+  }
+  /** Discard any live voice input (dictation or recording) without saving. */
+  function stopVoiceInput() {
+    micRef.current?.stop();
+    recorderRef.current?.cancel();
+  }
   function toggleMic(target = "note") {
-    stopSpeech(); primeSpeech();
-    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SR) return setErr("Este navegador no soporta dictado. Use Chrome o Safari, o escriba. / Voice not supported here; use Chrome/Safari or type.");
-    if (listening) { recRef.current?.stop(); setListening(false); return; }
-    const rec = new SR(); rec.lang = "es-US"; rec.interimResults = true; rec.continuous = true;
-    rec.onresult = (e: any) => {
-      const said = Array.from(e.results).map((r: any) => r[0].transcript).join(" ");
-      if (target === "note") setText(said); else setAnswers(a => ({ ...a, [target]: said }));
-    };
-    rec.onerror = (e: any) => { setListening(false); setErr(e.error === "not-allowed" ? "Micrófono bloqueado: permita el micrófono para esta página (candado junto a la dirección). / Microphone blocked: allow it in site settings." : `Error de micrófono: ${e.error}`); };
-    rec.onend = () => setListening(false);
-    recRef.current = rec; rec.start(); setListening(true); setListeningFor(target); setErr("");
+    // Tap while listening/recording ALWAYS stops — keyed off the live
+    // session, not possibly-stale UI state. Recording stop transcribes.
+    stopSpeech();
+    if (recorderRef.current?.recording) { recorderRef.current.finish(); return; }
+    if (mic().listening) { mic().stop(); return; }
+    primeSpeech(); setErr("");
+    // iOS Safari + installed PWA: Web Speech recognition is unreliable
+    // there, so MediaRecorder -> Whisper is the primary path. Elsewhere
+    // browser dictation first, recorder as fallback when dictation is absent.
+    const standalone = window.matchMedia?.("(display-mode: standalone)").matches ||
+      Boolean((navigator as any).standalone);
+    const recorderPath = prefersRecorderPath({
+      userAgent: navigator.userAgent, platform: navigator.platform,
+      maxTouchPoints: navigator.maxTouchPoints, standalone });
+    const hasRecorder = typeof (window as any).MediaRecorder !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getUserMedia);
+    const hasDictation = Boolean((window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition);
+    if (hasRecorder && (recorderPath || !hasDictation)) {
+      if (transcriptionConfigured === false) {
+        setVoiceNotice("La transcripción de voz necesita configuración (GROQ_API_KEY gratis u OPENAI_API_KEY). Por ahora escriba o toque una opción — eso sí funciona. / Voice transcription needs setup (free GROQ_API_KEY or OPENAI_API_KEY). For now type or tap a choice — those work.");
+        return;
+      }
+      setVoiceNotice("");
+      void recorder().start(target);
+      return;
+    }
+    mic().start(target);
   }
   async function confirmSave() {
-    stopSpeech();
+    stopSpeech(); stopVoiceInput();
     if (!analysis) return;
+    // Identity gate (mirrors the server): generic equipment or an unsettled
+    // ranch never saves — the clarifying questions must be answered first.
+    const identity = resolveEquipmentIdentity({
+      equipment: analysis.equipment, equipmentType: analysis.equipmentType,
+      ranch: analysis.ranch, serialNumber: analysis.serialNumber,
+      equipmentId: analysis.equipmentId, ranchConfirmed: analysis.ranchConfirmed,
+      answers, known: equipment, originalText: text,
+    });
+    if (!identity.complete || analysis.clarifyingQuestions.length > 0)
+      return setErr("Falta identificar la máquina: diga cuál unidad es (número o serie) y en qué rancho está. / Specify which unit (number or serial) and which ranch before saving.");
     setErr("");
     try {
       if (demo) {
-        const match = findEquipmentMatch(equipment, analysis.equipment, analysis.ranch);
-        const eq: Equipment = match ?? { id: crypto.randomUUID(), name: analysis.equipment,
-          type: analysis.equipmentType, ranch: analysis.ranch, currentEngineHours: analysis.engineHours,
+        const match = equipment.find(e => e.id === identity.equipmentId)
+          ?? equipment.find(e => identity.serialNumber &&
+              normalizeSerial(e.serialNumber ?? "") === normalizeSerial(identity.serialNumber))
+          ?? findEquipmentMatch(equipment, identity.equipment, identity.ranch);
+        const eqName2 = match?.name ?? (identity.serialNumber &&
+            !isSpecificEquipmentName(identity.equipment)
+          ? `${identity.equipment} (Serie ${identity.serialNumber})` : identity.equipment);
+        const eq: Equipment = match ?? { id: crypto.randomUUID(), name: eqName2,
+          type: identity.equipmentType, ranch: identity.ranch,
+          serialNumber: identity.serialNumber, currentEngineHours: analysis.engineHours,
           nextMaintenanceDate: analysis.nextMaintenanceDate,
           nextMaintenanceEngineHours: analysis.nextMaintenanceEngineHours, createdAt: new Date().toISOString() };
-        if (!match && analysis.equipment) setEquipment([...equipment, eq]);
-        const entry: LogEntry = { ...analysis, equipment: eq.name, ranch: eq.ranch || analysis.ranch,
+        if (!match) setEquipment([...equipment, eq]);
+        else if ((identity.serialNumber && !match.serialNumber) || (!match.ranch && identity.ranch))
+          setEquipment(equipment.map(e => e.id === match.id
+            ? { ...e, serialNumber: e.serialNumber || identity.serialNumber,
+                ranch: e.ranch || identity.ranch } : e));
+        const entry: LogEntry = { ...analysis, equipment: eq.name,
+          ranch: eq.ranch || identity.ranch, serialNumber: eq.serialNumber || identity.serialNumber,
+          ranchConfirmed: true,
           equipmentId: eq.id, id: crypto.randomUUID(), loggedBy: me?.name ?? "Manager",
           createdAt: new Date().toISOString(), status: analysis.parts ? "needs_parts" : "open", originalText: text };
         setLogs([entry, ...logs]);
@@ -257,7 +451,10 @@ export default function Home() {
     if (!eqForm?.id) return;
     setErr("");
     const numOrNull = (v: any) => v === "" || v == null ? null : Number(v);
+    if (!isSpecificEquipmentName(eqForm.name, eqForm.serialNumber ?? ""))
+      return setErr("Equipment name is too generic: add a unit number (e.g. Tractor 3) or a serial/unit ID.");
     const body = { name: eqForm.name.trim(), type: eqForm.type, ranch: eqForm.ranch,
+      serialNumber: (eqForm.serialNumber ?? "").trim(),
       currentEngineHours: numOrNull(eqForm.currentEngineHours),
       nextMaintenanceDate: eqForm.nextMaintenanceDate,
       nextMaintenanceEngineHours: numOrNull(eqForm.nextMaintenanceEngineHours) };
@@ -265,7 +462,8 @@ export default function Home() {
       if (demo) {
         setEquipment(equipment.map(e => e.id === eqForm.id ? { ...e, ...body } : e));
         setLogs(logs.map(l => l.equipmentId === eqForm.id
-          ? { ...l, equipment: body.name, equipmentType: body.type, ranch: body.ranch } : l));
+          ? { ...l, equipment: body.name, equipmentType: body.type, ranch: body.ranch,
+              serialNumber: body.serialNumber } : l));
       } else {
         await api(`/api/equipment/${eqForm.id}`, { method: "PATCH", body: JSON.stringify(body) });
         await refresh();
@@ -307,6 +505,8 @@ export default function Home() {
   }
   async function addEquipment() {
     if (!eqName.trim()) return setErr("Equipment name required.");
+    if (!isSpecificEquipmentName(eqName, eqSerial))
+      return setErr("Equipment name is too generic: add a unit number (e.g. Tractor 3) or a serial/unit ID.");
     setErr(""); setNotice("");
     const match = findEquipmentMatch(equipment, eqName, eqRanch);
     if (match) { // never double-log: open the existing record for editing instead
@@ -315,19 +515,21 @@ export default function Home() {
     }
     try {
       if (demo) setEquipment([...equipment, { id: crypto.randomUUID(), name: eqName.trim(),
-        type: eqType, ranch: eqRanch, currentEngineHours: null, nextMaintenanceDate: "",
+        type: eqType, ranch: eqRanch, serialNumber: eqSerial.trim(),
+        currentEngineHours: null, nextMaintenanceDate: "",
         nextMaintenanceEngineHours: null, createdAt: new Date().toISOString() }]);
       else {
         const d = await api("/api/equipment", { method: "POST",
-          body: JSON.stringify({ name: eqName.trim(), type: eqType, ranch: eqRanch }) });
+          body: JSON.stringify({ name: eqName.trim(), type: eqType, ranch: eqRanch,
+            serialNumber: eqSerial.trim() }) });
         if (d.deduplicated) setNotice(`Already existed as "${d.equipment.name}" — no duplicate created.`);
         await refresh();
       }
-      setEqName(""); setEqType(""); setEqRanch("");
+      setEqName(""); setEqType(""); setEqRanch(""); setEqSerial("");
     } catch (e: any) { setErr(e.message); }
   }
   function downloadCsv() {
-    const cols = ["createdAt","loggedBy","equipment","equipmentType","ranch","urgency","status","summaryEn","summaryEs","location","actionEn","parts","canRun","followUpRequired","followUpDate","nextMaintenanceDate","nextMaintenanceEngineHours","engineHours","laborHours"] as const;
+    const cols = ["createdAt","loggedBy","equipment","equipmentType","ranch","serialNumber","urgency","status","summaryEn","summaryEs","location","actionEn","parts","canRun","followUpRequired","followUpDate","nextMaintenanceDate","nextMaintenanceEngineHours","engineHours","laborHours"] as const;
     const csv = [cols.join(","), ...logs.map(l => cols.map(c => `"${String((l as any)[c] ?? "").replaceAll('"', '""')}"`).join(","))].join("\n");
     const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = "maintenance-logs.csv"; a.click();
   }
@@ -365,6 +567,7 @@ export default function Home() {
         <div><label>Name</label><input value={eqForm.name} onChange={e => setEqForm({ ...eqForm, name: e.target.value })} /></div>
         <div><label>Type</label><input value={eqForm.type} onChange={e => setEqForm({ ...eqForm, type: e.target.value })} placeholder="tractor, pump…" /></div>
         <div><label>Ranch</label><input value={eqForm.ranch} onChange={e => setEqForm({ ...eqForm, ranch: e.target.value })} /></div>
+        <div><label>Serial / unit ID</label><input value={eqForm.serialNumber ?? ""} onChange={e => setEqForm({ ...eqForm, serialNumber: e.target.value })} placeholder="e.g. JD-4520" /></div>
         <div><label>Current engine hours</label><input type="number" value={eqForm.currentEngineHours ?? ""} onChange={e => setEqForm({ ...eqForm, currentEngineHours: e.target.value })} /></div>
         <div><label>Next maintenance date</label><input type="date" value={eqForm.nextMaintenanceDate ?? ""} onChange={e => setEqForm({ ...eqForm, nextMaintenanceDate: e.target.value })} /></div>
         <div><label>Next maintenance @ engine hours</label><input type="number" value={eqForm.nextMaintenanceEngineHours ?? ""} onChange={e => setEqForm({ ...eqForm, nextMaintenanceEngineHours: e.target.value })} /></div>
@@ -394,6 +597,7 @@ export default function Home() {
           {field(en ? "Action taken (EN)" : "Acción (EN)", l.actionEn)}
           {field(en ? "Action taken (ES)" : "Acción (ES)", l.actionEs)}
           {field(en ? "Equipment type" : "Tipo de equipo", l.equipmentType)}
+          {field(en ? "Serial / unit ID" : "Serie / ID de unidad", l.serialNumber || eq?.serialNumber)}
           {field(en ? "Location" : "Ubicación", l.location)}
           {field(en ? "Urgency" : "Urgencia", l.urgency)}
           {field(en ? "Can it keep running?" : "¿Puede seguir?", yesNo(l.canRun, en))}
@@ -458,24 +662,75 @@ export default function Home() {
     </div>;
   };
 
+  const fmtTimer = (sec: number) =>
+    `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  /** Unmistakable listening state for EVERY mic: pulsing red panel,
+      animated waveform, elapsed timer, tap-to-stop instruction, and a
+      live transcript preview. */
+  const listeningPanel = (en: boolean, transcript: string, isRecording = false) => (
+    <div className="listeningPanel" role="status" aria-live="polite">
+      <div className="waveform" aria-hidden="true">
+        {[0, 1, 2, 3, 4, 5, 6].map(i =>
+          <span key={i} style={{ animationDelay: `${i * 0.12}s` }} />)}
+      </div>
+      <div className="listeningText">
+        <strong>🔴 {isRecording
+          ? (en ? "Recording… tap the mic again to stop and transcribe"
+             : "Grabando… toque el micrófono otra vez para parar y transcribir")
+          : (en ? "Listening… tap the mic again to stop"
+             : "Escuchando… toque el micrófono otra vez para parar")}</strong>
+        <span className="listenTimer">{fmtTimer(listenSeconds)} / 1:00</span>
+      </div>
+      <p className="transcriptPreview">
+        {transcript.trim() || (isRecording
+          ? (en ? "Speak now — transcription appears after you stop…"
+             : "Hable ahora — la transcripción aparece al parar…")
+          : (en ? "Speak now — your words will appear here…"
+             : "Hable ahora — sus palabras aparecerán aquí…"))}
+      </p>
+    </div>);
+
   const newLog = (en: boolean) => (
     <div className="card">
       <h2>{en ? "New log" : "Nuevo registro"}</h2>
       <p className="muted">{en ? "Speak or type in Spanish. The agent asks clarifying questions when something is missing."
         : "Hable o escriba en español. Si falta información, la app pregunta."}</p>
-      <button className={`mic ${listening && listeningFor === "note" ? "listening" : ""}`} onClick={() => toggleMic("note")} aria-label="Micrófono">🎙️</button>
+      <button type="button" disabled={transcribingFor === "note"}
+        className={`mic ${(listening || recording) && listeningFor === "note" ? "listening" : ""}`}
+        onClick={() => toggleMic("note")}
+        aria-pressed={(listening || recording) && listeningFor === "note"}
+        aria-label={(listening || recording) ? (en ? "Stop microphone" : "Parar el micrófono") : "Micrófono"}>
+        {transcribingFor === "note" ? "⏳"
+          : (listening || recording) && listeningFor === "note" ? "⏹" : "🎙️"}</button>
+      {(listening || recording) && listeningFor === "note" &&
+        listeningPanel(en, text, recording)}
+      {transcribingFor === "note" &&
+        <p className="listeningNote" role="status">⏳ {en ? "Transcribing…" : "Transcribiendo…"}</p>}
+      <div className="soundRow">
+        <button type="button" className={soundOn ? "secondary" : ""}
+          onClick={enableSound} aria-pressed={soundOn}>
+          {soundOn ? (en ? "🔊 Sound on — tap to hear again" : "🔊 Sonido activado — toque para escuchar")
+            : (en ? "🔊 Turn sound on (read questions aloud)" : "🔊 Activar sonido (leer preguntas en voz alta)")}
+        </button>
+        {speakingKey && <button type="button" className="secondary" onClick={stopSpeech}>
+          ⏹ {en ? "Stop reading" : "Detener lectura"}</button>}
+      </div>
+      {speechError && <p className="error" role="alert">{speechError}</p>}
+      {voiceNotice && <p className="notice" role="status">{voiceNotice}</p>}
       {err && <p className="error">{err}</p>}
       <label>{en ? "Note (Spanish is fine)" : "Nota (en español está bien)"}</label>
       <textarea rows={4} value={text} onChange={e => setText(e.target.value)}
         placeholder="Ej.: La bomba 2 está haciendo un ruido raro, tiene 1,800 horas del motor…" />
       <button disabled={!text.trim() || busy} onClick={() => analyze()}>{busy ? "…" : en ? "Analyze" : "Analizar"}</button>
       {analysis && <>
-        {analyzeMode === "demo" && <p className="muted">Demo analysis (no OPENAI_API_KEY): rule-based, not full translation.</p>}
+        {analyzeMode === "demo" && <p className="muted">Demo analysis (no GROQ_API_KEY / OPENAI_API_KEY): rule-based, not full translation.</p>}
         {analysis.clarifyingQuestions.length > 0 ? <>
           <h3>{en ? "Clarifying questions" : "Preguntas"}</h3>
           {analysis.clarifyingQuestions.map((q, i) => {
             const isSpeaking = speakingKey === q.field || speakingKey === "questions";
-            return <div key={q.field} className="question">
+            const isListening = (listening || recording) && listeningFor === q.field;
+            const isTranscribing = transcribingFor === q.field;
+            return <div key={q.field} className={`question ${isListening ? "listeningQuestion" : ""}`}>
             <div className="questionHead">
               <label>{en ? q.en : q.es} <span className="muted">{en ? q.es : q.en}</span></label>
               <button type="button" className="secondary speaker"
@@ -495,9 +750,17 @@ export default function Home() {
             <div className="answerRow">
               <input value={answers[q.field] ?? ""} onChange={e => { stopSpeech(); setAnswers({ ...answers, [q.field]: e.target.value }); }}
                 placeholder={en ? "Or answer by voice / typing…" : "O responda hablando / escribiendo…"} />
-              <button type="button" className={`secondary micSmall ${listening && listeningFor === q.field ? "listening" : ""}`}
-                onClick={() => toggleMic(q.field)} aria-label={en ? "Answer by voice" : "Responder hablando"}>🎙️</button>
+              <button type="button" disabled={isTranscribing}
+                className={`secondary micSmall ${isListening ? "listening" : ""}`}
+                onClick={() => toggleMic(q.field)} aria-pressed={isListening}
+                aria-label={isListening
+                  ? (en ? "Stop microphone" : "Parar el micrófono")
+                  : (en ? "Answer by voice" : "Responder hablando")}>
+                {isTranscribing ? "⏳" : isListening ? "⏹ Parar" : (en ? "🎙️ Speak" : "🎙️ Hablar")}</button>
             </div>
+            {isListening && listeningPanel(en, answers[q.field] ?? "", recording)}
+            {isTranscribing &&
+              <p className="listeningNote" role="status">⏳ {en ? "Transcribing…" : "Transcribiendo…"}</p>}
           </div>; })}
           <button onClick={() => { stopSpeech(); analyze(); }}>{en ? "Continue" : "Continuar"}</button>
         </> : <>
@@ -511,7 +774,8 @@ export default function Home() {
             </button>
           </div>
           <p><strong>ES:</strong> {analysis.summaryEs}</p><p><strong>EN:</strong> {analysis.summaryEn}</p>
-          <p className="muted">{analysis.equipment} · {analysis.urgency} · can run: {String(analysis.canRun)}
+          <p className="muted">{analysis.equipment}{analysis.serialNumber ? ` · Serie ${analysis.serialNumber}` : ""}
+            {analysis.ranch ? ` · ${analysis.ranch}` : ""} · {analysis.urgency} · can run: {String(analysis.canRun)}
             {analysis.engineHours != null && ` · engine ${analysis.engineHours}h`}{analysis.laborHours != null && ` · labor ${analysis.laborHours}h`}
             {analysis.nextMaintenanceDate && ` · next ${analysis.nextMaintenanceDate}`}</p>
           <button onClick={confirmSave}>{en ? "Save log" : "Guardar registro"}</button>
@@ -597,7 +861,8 @@ export default function Home() {
       <div className="card"><h2>Equipment</h2>
         <div className="row"><input placeholder="Name (Tractor 3)" value={eqName} onChange={e => setEqName(e.target.value)} />
         <input placeholder="Type (tractor, pump…)" value={eqType} onChange={e => setEqType(e.target.value)} />
-        <input placeholder="Ranch" value={eqRanch} onChange={e => setEqRanch(e.target.value)} /></div>
+        <input placeholder="Ranch" value={eqRanch} onChange={e => setEqRanch(e.target.value)} />
+        <input placeholder="Serial / unit ID (optional)" value={eqSerial} onChange={e => setEqSerial(e.target.value)} /></div>
         <button onClick={addEquipment}>Add equipment</button>
         <p className="muted">Equipment is also auto-created when a log names it. Name variants
           ("Tractor 3" / "tractor #3" / "Bomba dos") attach to the existing machine instead of duplicating it.</p>
@@ -605,6 +870,7 @@ export default function Home() {
         {equipment.map(e => <div className="row" key={e.id} style={{ alignItems: "center" }}>
           <span style={{ flex: 3 }}><strong>{e.name}</strong>
             {e.type ? ` · ${e.type}` : ""}{e.ranch ? ` · ${e.ranch}` : ""}
+            {e.serialNumber ? ` · Serie ${e.serialNumber}` : ""}
             {e.currentEngineHours != null && ` · ${e.currentEngineHours}h`}
             {e.nextMaintenanceDate && ` · next ${e.nextMaintenanceDate}`}
             {e.nextMaintenanceEngineHours != null && ` · next @ ${e.nextMaintenanceEngineHours}h`}

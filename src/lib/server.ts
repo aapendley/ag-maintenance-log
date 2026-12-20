@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { cookies } from "next/headers";
 import { findEquipmentMatch } from "./normalize";
+import { isSpecificEquipmentName, normalizeSerial } from "./equipmentIdentity";
 
 /* Server-only helpers. Never import this file into a client component:
    it reads SUPABASE_SERVICE_ROLE_KEY, which bypasses row-level security.
@@ -114,6 +115,8 @@ export function rowToLog(r: any) {
   return {
     id: r.id, equipmentId: r.equipment_id ?? null, loggedBy: r.logged_by, createdAt: r.created_at, status: r.status, originalText: r.original_text,
     equipment: r.equipment_name, equipmentType: r.equipment_type, ranch: r.ranch,
+    serialNumber: "", // filled from the equipment record where needed
+    ranchConfirmed: true, // saved logs already settled identity + ranch
     problemEs: r.problem_es, problemEn: r.problem_en, location: r.location, urgency: r.urgency,
     actionEs: r.action_es, actionEn: r.action_en, parts: r.parts, canRun: r.can_run,
     followUpRequired: r.follow_up_required, followUpDate: r.follow_up_date ?? "", followUpNote: r.follow_up_note,
@@ -125,6 +128,7 @@ export function rowToLog(r: any) {
 export function rowToEquipment(r: any) {
   return {
     id: r.id, name: r.name, type: r.type, ranch: r.ranch,
+    serialNumber: r.serial_number ?? "", // blank pre-migration / when unknown
     currentEngineHours: r.current_engine_hours, nextMaintenanceDate: r.next_maintenance_date ?? "",
     nextMaintenanceEngineHours: r.next_maintenance_engine_hours, createdAt: r.created_at,
   };
@@ -132,35 +136,66 @@ export function rowToEquipment(r: any) {
 export { str, num, date };
 
 /* ---------- Equipment dedupe: attach to existing machine, never double-log ---------- */
+/** Write an equipment insert/update, retrying without serial_number when the
+    live database has not run the serial migration yet (see schema.sql), so a
+    deploy before the migration still saves logs instead of erroring. */
+async function writeEquipment(
+  run: (patch: any) => PromiseLike<{ data: any; error: any }>, patch: any,
+) {
+  let { data, error } = await run(patch);
+  if (error && "serial_number" in patch &&
+      /serial_number/.test(String(error.message ?? ""))) {
+    const { serial_number: _dropped, ...rest } = patch;
+    ({ data, error } = await run(rest));
+  }
+  if (error) throw new Error(error.message);
+  return data;
+}
+
 export async function resolveEquipment(input: {
-  name: string; type?: string; ranch?: string;
+  name: string; type?: string; ranch?: string; serialNumber?: string;
+  equipmentId?: string | null;
   engineHours?: number | null; nextMaintenanceDate?: string;
   nextMaintenanceEngineHours?: number | null;
-}): Promise<{ id: string; name: string; type: string; ranch: string } | null> {
-  const name = str(input.name, 200).trim();
-  if (!name) return null;
+}): Promise<{ id: string; name: string; type: string; ranch: string; serialNumber: string } | null> {
+  let name = str(input.name, 200).trim();
+  const serial = str(input.serialNumber, 100).trim();
+  if (!name && !input.equipmentId && !serial) return null;
   const ranch = str(input.ranch, 200).trim();
   const { data: all, error: listErr } = await db().from("equipment").select("*")
     .order("created_at", { ascending: true });
   if (listErr) throw new Error(listErr.message);
-  const existing = findEquipmentMatch(all ?? [], name, ranch);
+  const rows = all ?? [];
+  // Identity order: explicit record id, then serial, then normalized name.
+  let existing = (input.equipmentId
+      ? rows.find((e: any) => e.id === input.equipmentId) : undefined)
+    ?? (normalizeSerial(serial)
+      ? rows.find((e: any) => normalizeSerial(e.serial_number ?? "") === normalizeSerial(serial))
+      : undefined)
+    ?? (name ? findEquipmentMatch(rows, name, ranch) : undefined);
+  if (!existing && !name) return null;
+  // A generic name + serial gets a canonical name carrying the serial, so
+  // history/list rows stay specific even before the serial column exists.
+  if (!existing && serial && !isSpecificEquipmentName(name))
+    name = `${name} (Serie ${serial})`;
   const patch: any = {};
   // Canonical spelling wins: keep the existing record's name/ranch so history
   // does not fragment into "Tractor 3" vs "tractor #3".
   if (!existing) { patch.name = name; patch.ranch = ranch; }
   else if (!existing.ranch && ranch) patch.ranch = ranch;
+  if (serial && normalizeSerial(existing?.serial_number ?? "") !== normalizeSerial(serial))
+    patch.serial_number = serial;
   const type = str(input.type, 100).trim();
   if (type && type !== existing?.type) patch.type = type;
   if (typeof input.engineHours === "number") patch.current_engine_hours = input.engineHours;
   if (date(input.nextMaintenanceDate)) patch.next_maintenance_date = date(input.nextMaintenanceDate);
   if (typeof input.nextMaintenanceEngineHours === "number")
     patch.next_maintenance_engine_hours = input.nextMaintenanceEngineHours;
-  const q = existing
+  const data = existing
     ? (Object.keys(patch).length
-        ? db().from("equipment").update(patch).eq("id", existing.id).select().single()
-        : Promise.resolve({ data: existing, error: null }))
-    : db().from("equipment").insert(patch).select().single();
-  const { data, error } = await q;
-  if (error) throw new Error(error.message);
-  return { id: data.id, name: data.name, type: data.type ?? "", ranch: data.ranch ?? "" };
+        ? await writeEquipment(p => db().from("equipment").update(p).eq("id", existing.id).select().single(), patch)
+        : existing)
+    : await writeEquipment(p => db().from("equipment").insert(p).select().single(), patch);
+  return { id: data.id, name: data.name, type: data.type ?? "", ranch: data.ranch ?? "",
+    serialNumber: data.serial_number ?? serial };
 }

@@ -44,6 +44,7 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
         name: "equipment" in b ? b.equipment : cur.equipment_name,
         type: "equipmentType" in b ? b.equipmentType : cur.equipment_type,
         ranch: "ranch" in b ? b.ranch : cur.ranch,
+        serialNumber: "serialNumber" in b ? b.serialNumber : undefined,
         engineHours: patch.engine_hours, nextMaintenanceDate: patch.next_maintenance_date ?? "",
         nextMaintenanceEngineHours: patch.next_maintenance_engine_hours,
       });

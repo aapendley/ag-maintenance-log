@@ -19,6 +19,7 @@ export async function POST(req: NextRequest) {
   const fill: any = {};
   if (!keep.type && dup.type) fill.type = dup.type;
   if (!keep.ranch && dup.ranch) fill.ranch = dup.ranch;
+  if (!keep.serial_number && dup.serial_number) fill.serial_number = dup.serial_number;
   if (keep.current_engine_hours == null && dup.current_engine_hours != null)
     fill.current_engine_hours = dup.current_engine_hours;
   if (!keep.next_maintenance_date && dup.next_maintenance_date)
@@ -26,7 +27,11 @@ export async function POST(req: NextRequest) {
   if (keep.next_maintenance_engine_hours == null && dup.next_maintenance_engine_hours != null)
     fill.next_maintenance_engine_hours = dup.next_maintenance_engine_hours;
   if (Object.keys(fill).length) {
-    const { error } = await db().from("equipment").update(fill).eq("id", keepId);
+    let { error } = await db().from("equipment").update(fill).eq("id", keepId);
+    if (error && "serial_number" in fill && /serial_number/.test(error.message)) {
+      const { serial_number: _dropped, ...rest } = fill;
+      ({ error } = await db().from("equipment").update(rest).eq("id", keepId));
+    }
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   }
   const { data: moved, error: moveErr } = await db().from("logs").update({

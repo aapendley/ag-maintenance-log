@@ -1,17 +1,34 @@
 import type { Analysis, Urgency } from "./types";
 import { CLARIFYING_CHOICES } from "./choices";
-/** Rule-based demo fallback when OPENAI_API_KEY is not set. Deliberately simple:
+import { enforceEquipmentIdentity, parseSerial, type KnownEquipment } from "./equipmentIdentity";
+/** Rule-based demo fallback when no AI key (GROQ_API_KEY / OPENAI_API_KEY) is set. Deliberately simple:
  *  it proves the flow and asks clarifying questions, but is not a translator.
  *  Closed questions (can-run, hours type, urgency, follow-up) carry tap
- *  choices; open questions (equipment, problem) stay voice/type. */
-export function demoAnalyze(text: string, answers: Record<string, string> = {}): Analysis {
-  const t = `${text} ${Object.values(answers).join(" ")}`.toLowerCase();
+ *  choices; open questions stay voice/type. Equipment identity is enforced
+ *  by equipmentIdentity: a generic "tractor" is never specific enough to
+ *  save — it asks which unit/serial and which ranch, offering known
+ *  equipment/ranches as tap chips. */
+export function demoAnalyze(
+  text: string, answers: Record<string, string> = {}, known: KnownEquipment[] = [],
+): Analysis {
+  // Chip answers encode a record id, not words to pattern-match.
+  const spokenAnswers = Object.entries(answers)
+    .filter(([k, v]) => k !== "equipment" || !v.startsWith("equipmentId:"))
+    .map(([, v]) => v);
+  const t = `${text} ${spokenAnswers.join(" ")}`.toLowerCase();
   const num = (re: RegExp) => { const m = t.match(re); return m ? parseFloat(m[1].replace(/,/g, "")) : null; };
   const engineHours = num(/([\d,]+(?:\.\d+)?)\s*(?:horas del motor|engine hours|horas en el hor[oó]metro)/);
   const laborHours = num(/([\d,]+(?:\.\d+)?)\s*(?:horas de trabajo|labor hours|horas trabajadas)/);
   const ambiguousHours = engineHours === null && laborHours === null ? num(/([\d,]+(?:\.\d+)?)\s*horas/) : null;
   const equipMatch = t.match(/(tractor|bomba|pump|cosechadora|harvester|cami[oó]n|truck|pivote|pivot|generador|generator|pozo|well|remolque|trailer|cuatrimoto|atv|utv|cargador|loader|fumigadora|sprayer)\s*#?\s*(\d+)?/);
-  const equipment = answers.equipment || (equipMatch ? `${equipMatch[1]}${equipMatch[2] ? " " + equipMatch[2] : ""}` : "");
+  const equipment = answers.equipment?.startsWith("equipmentId:") ? ""
+    : answers.equipment || (equipMatch ? `${equipMatch[1]}${equipMatch[2] ? " " + equipMatch[2] : ""}` : "");
+  // "en el rancho Norte" / "rancho Los Pinos" — stop at punctuation or a
+  // following clause word so the ranch name does not swallow the problem.
+  const ranchMatch = `${text} ${answers.ranch ?? ""}`.match(
+    /rancho\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+(?:\s+(?:de|del|la|las|los)\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+|\s+[A-ZÁÉÍÓÚÜÑ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]*){0,2})/);
+  const ranch = answers.ranch && !/^sin rancho$/i.test(answers.ranch.trim())
+    ? answers.ranch.trim() : (ranchMatch ? ranchMatch[1].trim() : "");
   const standard = /aceite|oil|filtro|filter|engrase|grease|servicio|service|mantenimiento/.test(t);
 
   const unsafe = /no es seguro|unsafe|peligro|fuego|humo/.test(t);
@@ -28,7 +45,7 @@ export function demoAnalyze(text: string, answers: Record<string, string> = {}):
     : /seguimiento|follow.?up|revisar|volver/.test(t);
 
   const questions: Analysis["clarifyingQuestions"] = [];
-  if (!equipment) questions.push({ field: "equipment", es: "¿Qué máquina es? Por ejemplo: Tractor 3 o Bomba 2.", en: "Which machine is it? For example: Tractor 3 or Pump 2.", choices: [] });
+  // Equipment/ranch identity questions are added by enforceEquipmentIdentity.
   if (!/ruido|fuga|aceite|filtro|no |roto|quebrado|caliente|vibra|llanta|bater/.test(t) && !answers.problem)
     questions.push({ field: "problem", es: "¿Cuál es el problema exactamente?", en: "What exactly is the problem?", choices: [] });
   if (ambiguousHours !== null && !answers.hoursType)
@@ -40,8 +57,10 @@ export function demoAnalyze(text: string, answers: Record<string, string> = {}):
   if (!followUpKnown)
     questions.push({ field: "followUp", es: "¿Necesita seguimiento después?", en: "Does it need follow-up later?", choices: CLARIFYING_CHOICES.followUp });
 
-  return {
-    equipment, equipmentType: equipMatch?.[1] ?? "", ranch: answers.ranch ?? "",
+  return enforceEquipmentIdentity({
+    equipment, equipmentType: equipMatch?.[1] ?? "", ranch,
+    serialNumber: parseSerial(`${text} ${answers.equipment ?? ""}`),
+    equipmentId: null, ranchConfirmed: Boolean(ranch),
     problemEs: answers.problem ?? text, problemEn: answers.problem ?? text,
     location: answers.location ?? "", urgency,
     actionEs: answers.action ?? "", actionEn: answers.action ?? "", parts: answers.parts ?? "",
@@ -51,5 +70,5 @@ export function demoAnalyze(text: string, answers: Record<string, string> = {}):
     engineHours: engineHours ?? (answers.hoursType?.toLowerCase().includes("motor") ? ambiguousHours : null),
     laborHours: laborHours ?? (answers.hoursType?.toLowerCase().includes("trabajo") ? ambiguousHours : null),
     summaryEs: text, summaryEn: text, clarifyingQuestions: questions,
-  };
+  }, answers, known, text);
 }
