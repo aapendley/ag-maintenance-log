@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
   const ext = /mp4|m4a|aac/i.test(file.type) ? "m4a"
     : /ogg/i.test(file.type) ? "ogg" : /wav/i.test(file.type) ? "wav"
     : /mpeg|mp3/i.test(file.type) ? "mp3" : "webm";
-  let lastStatus = 0;
+  const failures: string[] = [];
   for (const provider of providers) {
     const body = new FormData();
     body.append("file", file, `audio.${ext}`);
@@ -27,13 +27,22 @@ export async function POST(req: NextRequest) {
     body.append("language", "es");
     const r = await fetch(`${provider.baseUrl}/audio/transcriptions`, {
       method: "POST", headers: { Authorization: `Bearer ${provider.apiKey}` }, body,
-    }).catch(() => null);
+    }).catch((e: any) => {
+      failures.push(`${provider.name}/${provider.transcribeModel} network: ${e?.message ?? e}`);
+      return null;
+    });
     if (r?.ok) {
       const data = await r.json();
       return NextResponse.json({ text: data.text ?? "", mode: provider.name });
     }
-    lastStatus = r?.status ?? 0;
+    if (r) {
+      const text = await r.text().catch(() => "");
+      let detail = text.slice(0, 200);
+      try { detail = JSON.parse(text)?.error?.message ?? detail; } catch { /* keep raw */ }
+      failures.push(`${provider.name}/${provider.transcribeModel} HTTP ${r.status}: ${String(detail).slice(0, 200)}`);
+    }
   }
-  return NextResponse.json({ error: `transcription failed (${lastStatus || "network"})`,
+  console.error("transcribe: all AI providers failed:", failures.join(" | "));
+  return NextResponse.json({ error: `transcription failed: ${failures.join(" | ")}`,
     code: "transcription_failed" }, { status: 502 });
 }

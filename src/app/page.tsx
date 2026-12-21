@@ -38,6 +38,7 @@ export default function Home() {
   const [text, setText] = useState(""); const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [analyzeMode, setAnalyzeMode] = useState(""); const [busy, setBusy] = useState(false);
+  const [analyzeWarning, setAnalyzeWarning] = useState(""); // provider failure detail, shown not hidden
   const [listening, setListening] = useState(false); // browser dictation
   const [recording, setRecording] = useState(false); // MediaRecorder (iOS/PWA)
   const [transcribingFor, setTranscribingFor] = useState<string | null>(null);
@@ -54,6 +55,8 @@ export default function Home() {
   const speechGeneration = useRef(0);
   const speechTimers = useRef<any[]>([]);
   const speechArmed = useRef(false); // set by a tap/mic interaction, for autoplay policies
+  const utterancesRef = useRef<any[]>([]); // keep refs: GC'd utterances lose onend in Chrome
+  const resumeTimer = useRef<any>(null); // periodic resume() vs iOS pausing long speech
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [logForm, setLogForm] = useState<any>(null);   // manager editing a log
@@ -64,51 +67,82 @@ export default function Home() {
   function stopSpeech() {
     speechGeneration.current += 1;
     speechTimers.current.forEach(t => clearTimeout(t)); speechTimers.current = [];
+    if (resumeTimer.current) { clearInterval(resumeTimer.current); resumeTimer.current = null; }
     if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
     setSpeakingKey(null);
   }
   const speechSupported = () => typeof window !== "undefined" &&
     "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
   function primeSpeech() {
-    // Best-effort unlock inside a user gesture (Analyze/chip/mic tap).
-    // NOTE: a silent primer alone did NOT reliably unlock iOS Safari or
-    // desktop Chrome in live testing, so this only arms auto-read; the
-    // explicit "Activar sonido" button (audible test phrase, verified via
-    // onstart) is the dependable path, and failures surface visibly.
+    // Unlock speech INSIDE the user gesture (Analyze/chip/mic tap) so the
+    // later async auto-read is allowed. iOS Safari only honors
+    // speechSynthesis.speak() called synchronously in a gesture handler
+    // (or after such an unlock); getVoices()/resume() alone do NOT unlock
+    // it — that was the "listening portion doesn't work" bug. A near-silent
+    // primer utterance is the standard unlock.
     speechArmed.current = true;
-    if (!speechSupported()) return;
+    if (!speechSupported() || soundOn) return;
     try {
       const synth = window.speechSynthesis;
-      synth.getVoices(); // kick off async voice loading in Chrome
+      synth.getVoices(); // kick off async voice loading
+      if (synth.speaking || synth.pending) { synth.resume(); return; }
+      const primer = new SpeechSynthesisUtterance(" ");
+      primer.volume = 0.01; primer.rate = 1;
+      utterancesRef.current = [primer];
+      synth.speak(primer);
       synth.resume();
-    } catch { /* explicit sound button remains */ }
+    } catch { /* explicit Activar sonido button remains */ }
   }
-  /** Speak Spanish parts, with the two live-failure fixes:
-      1) cancel() then speak() in the same tick is dropped by Chrome —
-         wait a beat after cancelling before queueing utterances.
-      2) blocked/failed speech used to fail silently — onstart verifies
-         sound actually started (sets soundOn); onerror or a no-start
-         watchdog retries once with the default voice, then shows a
-         visible error with the Activar sonido / Escuchar path. */
+  /** Split into <=160-char sentence chunks: iOS Safari stalls/pauses on
+   *  long utterances and drops queued ones; short chunks survive. */
+  function speechChunks(parts: string[]): string[] {
+    const chunks: string[] = [];
+    for (const part of parts) {
+      const sentences = part.match(/[^.!?]+[.!?]*\s*/g) ?? [part];
+      let buf = "";
+      for (const sentence of sentences) {
+        if ((buf + sentence).length > 160 && buf) { chunks.push(buf.trim()); buf = ""; }
+        buf += sentence;
+        while (buf.length > 160) { // one very long sentence: hard-split
+          const cut = buf.lastIndexOf(" ", 160);
+          chunks.push(buf.slice(0, cut > 40 ? cut : 160).trim());
+          buf = buf.slice(cut > 40 ? cut : 160);
+        }
+      }
+      if (buf.trim()) chunks.push(buf.trim());
+    }
+    return chunks.filter(Boolean);
+  }
+  /** Speak Spanish parts. iOS rules that shaped this:
+   *  1) speak() must run SYNCHRONOUSLY in the tap handler — the old code
+   *     queued it in a 90ms setTimeout after cancel(), which broke the
+   *     gesture chain and iOS silently dropped it. Now: cancel only if
+   *     something is actually speaking/pending, and only then delay.
+   *  2) onstart verifies sound really started (sets soundOn); onerror or
+   *     a no-start watchdog retries once with the default voice, then
+   *     shows a visible error — never silent failure.
+   *  3) iOS pauses long speech; a periodic resume() keeps it going. */
   function speakSpanish(parts: string[], key: string, attempt = 0) {
-    const clean = parts.map(x => x.trim()).filter(Boolean);
+    const clean = speechChunks(parts.map(x => x.trim()).filter(Boolean));
     if (!clean.length) return;
     if (!speechSupported()) {
       setSpeechError("Este navegador no puede leer en voz alta. Use Chrome o Safari. / This browser cannot read aloud. Use Chrome or Safari.");
       return;
     }
+    const synth = window.speechSynthesis;
+    const wasBusy = synth.speaking || synth.pending;
     stopSpeech();
     const generation = speechGeneration.current;
-    const synth = window.speechSynthesis;
     setSpeakingKey(key); setSpeechError("");
     let started = false;
-    const timer = setTimeout(() => {
+    const begin = () => {
       if (speechGeneration.current !== generation) return;
       const voices = synth.getVoices();
       const voice = attempt > 0 ? undefined // retry: browser default voice
-        : voices.find(v => /^es[-_](MX|US)$/i.test(v.lang)) ||
+        : voices.find(v => /^es[-_](MX|US|419)$/i.test(v.lang) && v.localService) ||
+          voices.find(v => /^es[-_](MX|US|419)$/i.test(v.lang)) ||
           voices.find(v => /^es([-_]|$)/i.test(v.lang));
-      clean.forEach((part, i) => {
+      utterancesRef.current = clean.map((part, i) => {
         const utterance = new SpeechSynthesisUtterance(part);
         utterance.lang = voice?.lang || "es-MX";
         if (voice) utterance.voice = voice;
@@ -118,8 +152,10 @@ export default function Home() {
           started = true; setSoundOn(true); setSpeechError("");
         };
         utterance.onend = () => {
-          if (i === clean.length - 1 && speechGeneration.current === generation)
+          if (i === clean.length - 1 && speechGeneration.current === generation) {
             setSpeakingKey(null);
+            if (resumeTimer.current) { clearInterval(resumeTimer.current); resumeTimer.current = null; }
+          }
         };
         utterance.onerror = (e: any) => {
           if (speechGeneration.current !== generation) return;
@@ -127,26 +163,53 @@ export default function Home() {
           if (code === "interrupted" || code === "canceled") return; // our own stop
           if (!started && attempt === 0) { speakSpanish(clean, key, 1); return; }
           setSpeakingKey(null); setSoundOn(false);
-          setSpeechError(`No se pudo reproducir el sonido (${code}). Toque "Activar sonido" y revise el volumen. / Sound was blocked (${code}). Tap "Turn sound on" and check volume.`);
+          setSpeechError(`No se pudo reproducir el sonido (${code}). Toque "Activar sonido", revise el volumen y el interruptor de silencio. / Sound was blocked (${code}). Tap "Turn sound on", check volume and the silent switch.`);
         };
-        synth.speak(utterance);
+        return utterance;
       });
+      utterancesRef.current.forEach(u => synth.speak(u));
       synth.resume();
+      // iOS pauses synthesis after ~15s / on lock; nudge it while speaking.
+      if (resumeTimer.current) clearInterval(resumeTimer.current);
+      resumeTimer.current = setInterval(() => {
+        if (speechGeneration.current !== generation) {
+          clearInterval(resumeTimer.current); resumeTimer.current = null; return;
+        }
+        if (synth.paused) synth.resume();
+      }, 5000);
       // Watchdog: queued but never started = autoplay policy blocked it.
+      // pending-without-speaking also counts as blocked after one resume.
+      let nudged = false;
       const watchdog = setTimeout(() => {
         if (speechGeneration.current !== generation || started) return;
-        if (synth.speaking || synth.pending) return; // slow voice load, leave it
+        if (synth.speaking) { started = true; setSoundOn(true); return; }
+        if (synth.pending && !nudged) {
+          nudged = true; synth.resume();
+          speechTimers.current.push(setTimeout(() => {
+            if (speechGeneration.current !== generation || started || synth.speaking) return;
+            if (attempt === 0) { speakSpanish(clean, key, 1); return; }
+            setSpeakingKey(null); setSoundOn(false);
+            setSpeechError('El navegador bloqueó el sonido. Toque "Activar sonido" para escucharlo. / The browser blocked sound. Tap "Turn sound on" to hear it.');
+          }, 1500));
+          return;
+        }
         if (attempt === 0) { speakSpanish(clean, key, 1); return; }
         setSpeakingKey(null); setSoundOn(false);
         setSpeechError('El navegador bloqueó el sonido. Toque "Activar sonido" para escucharlo. / The browser blocked sound. Tap "Turn sound on" to hear it.');
       }, 1800);
       speechTimers.current.push(watchdog);
-    }, 90); // let Chrome finish cancel() before speak()
-    speechTimers.current.push(timer);
+    };
+    if (wasBusy) {
+      // Chrome drops speak() in the same tick as cancel(); wait a beat.
+      // (Gesture chain is already established when speech was playing.)
+      speechTimers.current.push(setTimeout(begin, 90));
+    } else {
+      begin(); // synchronous, inside the tap gesture — iOS requirement
+    }
   }
   /** Explicit sound-on priming: speaks an audible test phrase inside the
-      tap gesture (the only reliable iOS Safari unlock) and verifies it
-      via onstart. If questions/review are waiting, reads those instead. */
+   *  tap gesture (the only reliable iOS Safari unlock) and verifies it
+   *  via onstart. If questions/review are waiting, reads those instead. */
   function enableSound() {
     speechArmed.current = true;
     if (analysis?.clarifyingQuestions.length) {
@@ -279,6 +342,7 @@ export default function Home() {
           ranch: e.ranch, serialNumber: e.serialNumber ?? "" })),
       }) });
       setAnalysis(d.analysis); setAnalyzeMode(d.mode);
+      setAnalyzeWarning(String(d.warning ?? ""));
     } catch (e: any) { setErr(e.message); }
     setBusy(false);
   }
@@ -355,6 +419,9 @@ export default function Home() {
     // Tap while listening/recording ALWAYS stops — keyed off the live
     // session, not possibly-stale UI state. Recording stop transcribes.
     stopSpeech();
+    // Tap during the permission/startup window must not silently cancel
+    // the session that is about to start; wait for the panel instead.
+    if (recorderRef.current?.isStarting) return;
     if (recorderRef.current?.recording) { recorderRef.current.finish(); return; }
     if (mic().listening) { mic().stop(); return; }
     primeSpeech(); setErr("");
@@ -723,7 +790,12 @@ export default function Home() {
         placeholder="Ej.: La bomba 2 está haciendo un ruido raro, tiene 1,800 horas del motor…" />
       <button disabled={!text.trim() || busy} onClick={() => analyze()}>{busy ? "…" : en ? "Analyze" : "Analizar"}</button>
       {analysis && <>
-        {analyzeMode === "demo" && <p className="muted">Demo analysis (no GROQ_API_KEY / OPENAI_API_KEY): rule-based, not full translation.</p>}
+        {analyzeMode === "demo" && <p className="error" role="alert">
+          ⚠️ Demo analysis — rule-based, not full translation.
+          {analyzeWarning ? ` AI provider failed: ${analyzeWarning}` : " No AI key configured."}
+        </p>}
+        {analyzeMode && analyzeMode !== "demo" && analyzeWarning &&
+          <p className="notice" role="status">AI analysis recovered via fallback. {analyzeWarning}</p>}
         {analysis.clarifyingQuestions.length > 0 ? <>
           <h3>{en ? "Clarifying questions" : "Preguntas"}</h3>
           {analysis.clarifyingQuestions.map((q, i) => {

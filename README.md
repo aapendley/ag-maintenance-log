@@ -27,7 +27,7 @@ Spanish voice/text maintenance logs from workers → clarifying questions → st
 
 ### 3. AI provider — Groq free tier (voice + translation + clarifying questions)
 1. Create a free account at **console.groq.com** → **API Keys → Create API Key**. No paid plan needed for the pilot free tier.
-2. Set `GROQ_API_KEY` in Vercel (step 4). Transcription uses `whisper-large-v3-turbo`; analysis/translation uses `llama-3.3-70b-versatile` (override with `GROQ_TRANSCRIBE_MODEL` / `GROQ_ANALYZE_MODEL`).
+2. Set `GROQ_API_KEY` in Vercel (step 4). Transcription uses `whisper-large-v3-turbo`; analysis/translation uses `openai/gpt-oss-120b` with `openai/gpt-oss-20b` fallback (llama-3.3-70b-versatile was shut down by Groq 2026-08-16; override with `GROQ_TRANSCRIBE_MODEL` / `GROQ_ANALYZE_MODEL` / `GROQ_ANALYZE_FALLBACK_MODEL`). If AI analysis fails, the UI shows the provider error instead of silently using demo mode.
 3. Optional fallback: `OPENAI_API_KEY` (platform.openai.com) is used only if Groq is absent/failing. With neither key, analysis is the labeled rule-based demo and iOS voice shows an honest "needs setup" notice (typing/chips still work).
 4. Keys are only used in server routes (`src/app/api/analyze`, `src/app/api/transcribe`) — never shipped to the browser.
 

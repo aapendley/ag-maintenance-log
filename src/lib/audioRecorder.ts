@@ -64,6 +64,7 @@ export class AudioRecorder {
   constructor(private opts: AudioRecorderOptions) {}
 
   get recording() { return this.rec !== null || this.starting; }
+  get isStarting() { return this.starting; }
   get recordingFor() { return this.target; }
 
   /** Tap toggles: recording -> stop + deliver blob; idle -> start. */
@@ -77,13 +78,19 @@ export class AudioRecorder {
     const gen = ++this.generation;
     this.starting = true;
     this.target = target;
+    // Show the listening panel immediately, including while the iOS
+    // permission prompt is up — previously state only flipped after
+    // getUserMedia resolved, so the mic looked dead on first tap.
+    this.opts.onState(true, target);
     let stream: StreamLike;
     try {
       stream = await this.opts.getUserMedia();
     } catch (e: any) {
       this.starting = false;
-      if (this.generation === gen)
+      if (this.generation === gen) {
+        this.opts.onState(false, target);
         this.opts.onError(String(e?.name ?? e?.message ?? "mic-denied"));
+      }
       return false;
     }
     if (this.generation !== gen) { // cancelled while permission prompt was up
@@ -95,6 +102,7 @@ export class AudioRecorder {
     try { rec = this.opts.createRecorder(stream); }
     catch {
       this.starting = false;
+      this.opts.onState(false, target);
       stream.getTracks().forEach(t => { try { t.stop(); } catch { /* dead */ } });
       this.opts.onError("recorder-not-supported");
       return false;
