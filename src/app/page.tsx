@@ -54,7 +54,6 @@ export default function Home() {
   const listenStartedAt = useRef(0);
   const speechGeneration = useRef(0);
   const speechTimers = useRef<any[]>([]);
-  const speechArmed = useRef(false); // set by a tap/mic interaction, for autoplay policies
   const utterancesRef = useRef<any[]>([]); // keep refs: GC'd utterances lose onend in Chrome
   const resumeTimer = useRef<any>(null); // periodic resume() vs iOS pausing long speech
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -73,26 +72,6 @@ export default function Home() {
   }
   const speechSupported = () => typeof window !== "undefined" &&
     "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
-  function primeSpeech() {
-    // Unlock speech INSIDE the user gesture (Analyze/chip/mic tap) so the
-    // later async auto-read is allowed. iOS Safari only honors
-    // speechSynthesis.speak() called synchronously in a gesture handler
-    // (or after such an unlock); getVoices()/resume() alone do NOT unlock
-    // it — that was the "listening portion doesn't work" bug. A near-silent
-    // primer utterance is the standard unlock.
-    speechArmed.current = true;
-    if (!speechSupported() || soundOn) return;
-    try {
-      const synth = window.speechSynthesis;
-      synth.getVoices(); // kick off async voice loading
-      if (synth.speaking || synth.pending) { synth.resume(); return; }
-      const primer = new SpeechSynthesisUtterance(" ");
-      primer.volume = 0.01; primer.rate = 1;
-      utterancesRef.current = [primer];
-      synth.speak(primer);
-      synth.resume();
-    } catch { /* explicit Activar sonido button remains */ }
-  }
   /** Split into <=160-char sentence chunks: iOS Safari stalls/pauses on
    *  long utterances and drops queued ones; short chunks survive. */
   function speechChunks(parts: string[]): string[] {
@@ -207,18 +186,11 @@ export default function Home() {
       begin(); // synchronous, inside the tap gesture — iOS requirement
     }
   }
-  /** Explicit sound-on priming: speaks an audible test phrase inside the
-   *  tap gesture (the only reliable iOS Safari unlock) and verifies it
-   *  via onstart. If questions/review are waiting, reads those instead. */
+  /** Explicit sound test only. Read-aloud is never automatic: each
+   *  clarifying question (and the review summary) is spoken only when
+   *  the user taps that item's own Escuchar button. */
   function enableSound() {
-    speechArmed.current = true;
-    if (analysis?.clarifyingQuestions.length) {
-      speakSpanish([
-        analysis.clarifyingQuestions.length === 1 ? "Tengo una pregunta." : "Tengo preguntas.",
-        ...analysis.clarifyingQuestions.map((q, i) => questionSpeech(q, i)),
-      ], "questions");
-    } else if (analysis) speakSpanish([reviewSpeech(analysis)], "review");
-    else speakSpanish(["Sonido activado. Las preguntas se leerán en voz alta."], "sound-test");
+    speakSpanish(["Sonido activado. Toque Escuchar en una pregunta para oírla."], "sound-test");
   }
   const questionSpeech = (q: Analysis["clarifyingQuestions"][number], index?: number) => {
     const choices = q.choices?.length
@@ -254,20 +226,10 @@ export default function Home() {
   // Never keep talking over another screen/tab/log detail.
   useEffect(() => { stopSpeech(); stopVoiceInput(); }, [tab, role, selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => { stopSpeech(); stopVoiceInput(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  // Workers who cannot read should not have to find a button first: after the
-  // tap that triggered analysis, read every clarifying question (and its tap
-  // choices) in Spanish, or the review summary when there are no questions.
-  useEffect(() => {
-    if (!analysis || !speechArmed.current) return;
-    if (analysis.clarifyingQuestions.length > 0) {
-      speakSpanish([
-        analysis.clarifyingQuestions.length === 1 ? "Tengo una pregunta." : "Tengo preguntas.",
-        ...analysis.clarifyingQuestions.map((q, i) => questionSpeech(q, i)),
-      ], "questions");
-    } else {
-      speakSpanish([reviewSpeech(analysis)], "review");
-    }
-  }, [analysis]); // eslint-disable-line react-hooks/exhaustive-deps
+  // New analysis replaces the questions on screen; stop any speech for
+  // the old set. Nothing auto-reads: one question at a time, on its
+  // Escuchar tap only.
+  useEffect(() => { stopSpeech(); }, [analysis]); // eslint-disable-line react-hooks/exhaustive-deps
   // Visible listening timer for every mic (main + per-question).
   useEffect(() => {
     if (!listening && !recording) { setListenSeconds(0); return; }
@@ -333,7 +295,7 @@ export default function Home() {
     if (!demo) { setLogs([]); setEquipment([]); setWorkers([]); setAlertsData(null); }
   }
   async function analyze(extra = answers) {
-    stopSpeech(); stopVoiceInput(); primeSpeech();
+    stopSpeech(); stopVoiceInput();
     setBusy(true); setErr("");
     try {
       const d = await api("/api/analyze", { method: "POST", body: JSON.stringify({
@@ -424,7 +386,7 @@ export default function Home() {
     if (recorderRef.current?.isStarting) return;
     if (recorderRef.current?.recording) { recorderRef.current.finish(); return; }
     if (mic().listening) { mic().stop(); return; }
-    primeSpeech(); setErr("");
+    setErr("");
     // iOS Safari + installed PWA: Web Speech recognition is unreliable
     // there, so MediaRecorder -> Whisper is the primary path. Elsewhere
     // browser dictation first, recorder as fallback when dictation is absent.
@@ -776,8 +738,8 @@ export default function Home() {
       <div className="soundRow">
         <button type="button" className={soundOn ? "secondary" : ""}
           onClick={enableSound} aria-pressed={soundOn}>
-          {soundOn ? (en ? "🔊 Sound on — tap to hear again" : "🔊 Sonido activado — toque para escuchar")
-            : (en ? "🔊 Turn sound on (read questions aloud)" : "🔊 Activar sonido (leer preguntas en voz alta)")}
+          {soundOn ? (en ? "🔊 Sound on — tap to test again" : "🔊 Sonido activado — toque para probar")
+            : (en ? "🔊 Turn sound on" : "🔊 Activar sonido")}
         </button>
         {speakingKey && <button type="button" className="secondary" onClick={stopSpeech}>
           ⏹ {en ? "Stop reading" : "Detener lectura"}</button>}
@@ -799,7 +761,8 @@ export default function Home() {
         {analysis.clarifyingQuestions.length > 0 ? <>
           <h3>{en ? "Clarifying questions" : "Preguntas"}</h3>
           {analysis.clarifyingQuestions.map((q, i) => {
-            const isSpeaking = speakingKey === q.field || speakingKey === "questions";
+            const speechKey = `question-${i}-${q.field}`;
+            const isSpeaking = speakingKey === speechKey;
             const isListening = (listening || recording) && listeningFor === q.field;
             const isTranscribing = transcribingFor === q.field;
             return <div key={q.field} className={`question ${isListening ? "listeningQuestion" : ""}`}>
@@ -808,7 +771,7 @@ export default function Home() {
               <button type="button" className="secondary speaker"
                 aria-label={isSpeaking ? "Detener lectura / Stop reading" : "Escuchar pregunta / Listen to question"}
                 aria-pressed={isSpeaking}
-                onClick={() => isSpeaking ? stopSpeech() : speakSpanish([questionSpeech(q, i)], q.field)}>
+                onClick={() => isSpeaking ? stopSpeech() : speakSpanish([questionSpeech(q, i)], speechKey)}>
                 {isSpeaking ? "⏹ Detener" : "🔊 Escuchar"}
               </button>
             </div>
